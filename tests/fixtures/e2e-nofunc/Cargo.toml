@@ -1,0 +1,10 @@
+[package]
+name = "e2e-nofunc"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone fixture crate, not part of the cargo-reach workspace.
+[workspace]
+
+[dependencies]
+zstd = "=0.4.9"
