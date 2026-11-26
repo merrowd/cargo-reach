@@ -1,0 +1,108 @@
+//! End-to-end tests: run the built binary against fixture crates that
+//! depend on real vulnerable versions, with the fixture advisory DB.
+//!
+//! These need network (crates.io) and a full call-graph build, so they
+//! are ignored by default: `cargo test -- --ignored e2e`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new("tests/fixtures").join(name)
+}
+
+/// Fetch the fixture's dependencies so their sources are on disk for the
+/// call-graph build, then run the binary against it.
+fn audit(fixture_name: &str, extra_args: &[&str]) -> (bool, Value) {
+    let manifest = fixture(fixture_name).join("Cargo.toml");
+    let fetch = Command::new("cargo")
+        .args(["fetch", "--manifest-path"])
+        .arg(&manifest)
+        .status()
+        .expect("cargo fetch runs");
+    assert!(fetch.success(), "cargo fetch failed for {fixture_name}");
+
+    let binary = env!("CARGO_BIN_EXE_cargo-reach");
+    let mut cmd = Command::new(binary);
+    cmd.args(["audit", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--advisory-db", "tests/fixtures", "--json"])
+        .args(extra_args);
+    let output = cmd.output().expect("cargo-reach runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("not JSON: {stdout}"));
+    (output.status.success(), parsed)
+}
+
+fn finding<'a>(output: &'a Value, id: &str) -> &'a Value {
+    output
+        .as_array()
+        .expect("output is a JSON array")
+        .iter()
+        .find(|f| f["advisory"]["id"] == id)
+        .unwrap_or_else(|| panic!("no finding for {id} in {output}"))
+}
+
+#[test]
+#[ignore]
+fn e2e_reachable_smallvec() {
+    let (ok, output) = audit("e2e-vuln", &[]);
+    assert!(ok, "audit without --deny-reachable exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2021-0003");
+    assert_eq!(found["version"], "1.6.0");
+    let chain = found["verdict"]["Reachable"]["chain"]
+        .as_array()
+        .expect("reachable verdict carries a chain");
+    assert!(
+        chain
+            .iter()
+            .any(|step| step == "smallvec::SmallVec::insert_many"),
+        "witness chain names the vulnerable function: {chain:?}"
+    );
+    assert_eq!(chain.last().unwrap(), "smallvec::SmallVec::insert_many");
+
+    let (denied, _) = audit("e2e-vuln", &["--deny-reachable"]);
+    assert!(
+        !denied,
+        "--deny-reachable exits non-zero on a reachable finding"
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_unreachable_when_function_not_called() {
+    let (ok, output) = audit("e2e-clean", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2021-0003");
+    assert_eq!(found["version"], "1.6.0");
+    assert_eq!(found["verdict"], "Unreachable");
+}
+
+#[test]
+#[ignore]
+fn e2e_unknown_without_affected_functions() {
+    // RUSTSEC-2026-0393 (zstd) names no functions. The fixture calls into
+    // zstd, so the crate is used but no specific function can be blamed.
+    let (ok, output) = audit("e2e-nofunc", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2026-0393");
+    assert_eq!(found["version"], "0.4.9");
+    assert_eq!(
+        found["verdict"],
+        serde_json::json!({"Unknown": {"reason": "advisory has no affected function data"}})
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_unreachable_without_any_call_into_the_crate() {
+    // Same advisory, but the fixture never calls into zstd at all.
+    let (ok, output) = audit("e2e-nofunc-unused", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2026-0393");
+    assert_eq!(found["version"], "0.4.9");
+    assert_eq!(found["verdict"], "Unreachable");
+}
