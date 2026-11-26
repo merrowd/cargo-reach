@@ -268,6 +268,9 @@ struct Collector {
     fn_index: HashMap<String, usize>,
     type_names: HashSet<String>,
     visited_files: HashSet<(String, PathBuf)>,
+    /// `pub use` re-exports, as written: re-exported full path ->
+    /// target path. Chains are followed in `finish`.
+    reexports: HashMap<String, String>,
 }
 
 impl Collector {
@@ -278,6 +281,7 @@ impl Collector {
             fn_index: HashMap::new(),
             type_names: HashSet::new(),
             visited_files: HashSet::new(),
+            reexports: HashMap::new(),
         }
     }
 
@@ -353,6 +357,8 @@ impl Collector {
         // `use` items apply to the whole module regardless of position,
         // so gather them before analysing any function.
         let mut scope = scope.clone();
+        let mut module_full_path = vec![crate_name.to_owned()];
+        module_full_path.extend(module_path.iter().cloned());
         for item in items {
             match item {
                 Item::Use(item_use) => {
@@ -363,6 +369,9 @@ impl Collector {
                         &mut scope,
                         crate_name,
                         &module_path,
+                        matches!(item_use.vis, Visibility::Public(_)),
+                        &module_full_path,
+                        &mut self.reexports,
                     );
                 }
                 Item::ForeignMod(foreign) => {
@@ -529,6 +538,16 @@ impl Collector {
         let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
         let mut unresolved: HashMap<String, Vec<Unresolved>> = HashMap::new();
         let mut roots: HashSet<String> = HashSet::new();
+        // Every proper prefix of a node path is a module (or type) path,
+        // so a re-export pointing at one names a real module.
+        let mut prefixes: HashSet<String> = HashSet::new();
+        for path in &nodes {
+            let parts: Vec<&str> = path.split("::").collect();
+            for i in 1..parts.len() {
+                prefixes.insert(parts[..i].join("::"));
+            }
+        }
+        let reexports = resolve_reexports(&self.reexports, &nodes, &prefixes, &self.dep_names);
         for func in &self.fns {
             if func.is_lib && func.is_pub && !func.is_test {
                 roots.insert(func.path.clone());
@@ -545,6 +564,7 @@ impl Collector {
                     &by_last_two,
                     &self.type_names,
                     &self.dep_names,
+                    &reexports,
                 ) {
                     Resolved::Target(target) => {
                         nodes.insert(target.clone());
@@ -573,6 +593,7 @@ enum Resolved {
     Unresolved(Unresolved),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_call(
     call: &RawCall,
     func: &FnInfo,
@@ -581,6 +602,7 @@ fn resolve_call(
     by_last_two: &HashMap<String, Vec<String>>,
     type_names: &HashSet<String>,
     dep_names: &HashSet<String>,
+    reexports: &HashMap<String, String>,
 ) -> Resolved {
     match call {
         RawCall::Other { text } => Resolved::Unresolved(Unresolved {
@@ -677,6 +699,14 @@ fn resolve_call(
                     return Resolved::Target(candidate.clone());
                 }
             }
+            // A call through a re-exported path: `pub use inner::helper;`
+            // then `crate::helper()` reaches `inner::helper`.
+            for candidate in std::iter::once(text.as_str()).chain(tries.iter().map(String::as_str))
+            {
+                if let Some(target) = expand_reexport(candidate, reexports, nodes, dep_names) {
+                    return Resolved::Target(target);
+                }
+            }
             // Imported name: `use dep::foo;` then `foo()`.
             if let Some(base) = func.scope.imports.get(first) {
                 let mut parts = vec![base.clone()];
@@ -687,6 +717,10 @@ fn resolve_call(
                 }
                 if is_dep_path(&expanded, dep_names) {
                     return Resolved::Target(expanded);
+                }
+                // The import points at a re-exported path.
+                if let Some(target) = expand_reexport(&expanded, reexports, nodes, dep_names) {
+                    return Resolved::Target(target);
                 }
             }
             // Unqualified call: try the crate root, then the current module.
@@ -702,6 +736,12 @@ fn resolve_call(
             let in_module = join(&mod_parts);
             if nodes.contains(&in_module) {
                 return Resolved::Target(in_module);
+            }
+            // Either may be a re-exported path.
+            if let Some(target) = expand_reexport(&at_root, reexports, nodes, dep_names)
+                .or_else(|| expand_reexport(&in_module, reexports, nodes, dep_names))
+            {
+                return Resolved::Target(target);
             }
             // Glob import: `use foo::*;` then `bar()`.
             for glob in &func.scope.globs {
@@ -764,6 +804,80 @@ fn is_dep_path(path: &str, dep_names: &HashSet<String>) -> bool {
     path.split("::")
         .next()
         .is_some_and(|first| dep_names.contains(first))
+}
+
+/// Follow recorded `pub use` re-exports to their real definitions.
+/// Each raw entry maps a re-exported path to the path it was written
+/// as, which may itself be a re-export or a path relative to the crate
+/// root. Chains are followed; a cycle or a target that is neither a
+/// function, a module prefix, nor a dependency path drops the entry,
+/// so a call through it stays unresolved instead of guessing a target.
+fn resolve_reexports(
+    raw: &HashMap<String, String>,
+    nodes: &HashSet<String>,
+    prefixes: &HashSet<String>,
+    dep_names: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut resolved = HashMap::new();
+    for (exported, target) in raw {
+        let crate_name = exported.split("::").next().unwrap_or("");
+        let mut current = target.clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut found = None;
+        while seen.insert(current.clone()) {
+            if nodes.contains(&current)
+                || prefixes.contains(&current)
+                || is_dep_path(&current, dep_names)
+            {
+                found = Some(current.clone());
+                break;
+            }
+            let next = raw.get(&current).cloned().or_else(|| {
+                let prefixed = format!("{crate_name}::{current}");
+                raw.get(&prefixed).cloned()
+            });
+            match next {
+                Some(next) => current = next,
+                None => {
+                    let prefixed = format!("{crate_name}::{current}");
+                    if nodes.contains(&prefixed) || prefixes.contains(&prefixed) {
+                        found = Some(prefixed);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(target) = found {
+            resolved.insert(exported.clone(), target);
+        }
+    }
+    resolved
+}
+
+/// Follow a re-exported path to its real definition. The path itself
+/// may be a re-export, or it may start with a re-exported module,
+/// e.g. `crate::sub::helper` where `sub` is re-exported from
+/// elsewhere. The result is only returned when it names a function in
+/// the graph or a dependency path, so a re-exported module never
+/// invents a callee that does not exist.
+fn expand_reexport(
+    path: &str,
+    reexports: &HashMap<String, String>,
+    nodes: &HashSet<String>,
+    dep_names: &HashSet<String>,
+) -> Option<String> {
+    let mut candidate = reexports.get(path).cloned();
+    if candidate.is_none() {
+        let mut end = path.len();
+        while let Some(idx) = path[..end].rfind("::") {
+            if let Some(target) = reexports.get(&path[..idx]) {
+                candidate = Some(format!("{target}{}", &path[idx..]));
+                break;
+            }
+            end = idx;
+        }
+    }
+    candidate.filter(|c| nodes.contains(c) || is_dep_path(c, dep_names))
 }
 
 /// Whether an unresolved call written as `candidate` could be a call to
@@ -1139,18 +1253,35 @@ fn resolve_mod_file(dir: &Path, name: &str, path_attr: Option<&str>) -> Option<P
     None
 }
 
-/// Record one `use` tree into the module scope.
+/// Record one `use` tree into the module scope. When `is_pub`, the
+/// tree is also a re-export: the exported path is recorded in
+/// `reexports` so calls through it resolve to the real definition.
+/// Glob re-exports are not recorded; calls through them stay
+/// unresolved rather than guessed at.
+#[allow(clippy::too_many_arguments)]
 fn add_use_tree(
     tree: &UseTree,
     prefix: &mut Vec<String>,
     scope: &mut ModuleScope,
     crate_name: &str,
     module_path: &[String],
+    is_pub: bool,
+    module_full_path: &[String],
+    reexports: &mut HashMap<String, String>,
 ) {
     match tree {
         UseTree::Path(use_path) => {
             prefix.push(use_path.ident.to_string());
-            add_use_tree(&use_path.tree, prefix, scope, crate_name, module_path);
+            add_use_tree(
+                &use_path.tree,
+                prefix,
+                scope,
+                crate_name,
+                module_path,
+                is_pub,
+                module_full_path,
+                reexports,
+            );
             prefix.pop();
         }
         UseTree::Name(use_name) => {
@@ -1164,6 +1295,11 @@ fn add_use_tree(
             }
             let mut full = resolved;
             full.push(use_name.ident.to_string());
+            if is_pub {
+                let mut exported = module_full_path.to_vec();
+                exported.push(use_name.ident.to_string());
+                reexports.insert(exported.join("::"), full.join("::"));
+            }
             scope
                 .imports
                 .insert(use_name.ident.to_string(), full.join("::"));
@@ -1171,6 +1307,11 @@ fn add_use_tree(
         UseTree::Rename(use_rename) => {
             let mut full = resolve_use_prefix(prefix, crate_name, module_path);
             full.push(use_rename.ident.to_string());
+            if is_pub {
+                let mut exported = module_full_path.to_vec();
+                exported.push(use_rename.rename.to_string());
+                reexports.insert(exported.join("::"), full.join("::"));
+            }
             scope
                 .imports
                 .insert(use_rename.rename.to_string(), full.join("::"));
@@ -1181,7 +1322,16 @@ fn add_use_tree(
         }
         UseTree::Group(use_group) => {
             for item in &use_group.items {
-                add_use_tree(item, prefix, scope, crate_name, module_path);
+                add_use_tree(
+                    item,
+                    prefix,
+                    scope,
+                    crate_name,
+                    module_path,
+                    is_pub,
+                    module_full_path,
+                    reexports,
+                );
             }
         }
     }
@@ -1393,6 +1543,98 @@ mod tests {
         assert_eq!(graph.query("testcrate::dead"), Reachability::Unreachable);
         assert!(matches!(
             graph.query("testcrate::ffi_thing"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn reexported_function_resolves_through_crate_path() {
+        let graph = lib(
+            "mod inner { fn helper() {} } pub use inner::helper; pub fn a() { crate::helper(); }",
+        );
+        assert_eq!(
+            reachable(&graph, "testcrate::inner::helper"),
+            ["testcrate::a", "testcrate::inner::helper"]
+        );
+    }
+
+    #[test]
+    fn reexport_imported_into_another_module_resolves() {
+        let graph = lib(
+            "mod inner { fn helper() {} } pub use inner::helper; mod other { use crate::helper; pub fn b() { helper(); } }",
+        );
+        assert_eq!(
+            reachable(&graph, "testcrate::inner::helper"),
+            ["testcrate::other::b", "testcrate::inner::helper"]
+        );
+    }
+
+    #[test]
+    fn renamed_reexport_resolves() {
+        let graph = lib("mod foo { fn bar() {} } pub use foo::bar as baz; pub fn a() { baz(); }");
+        assert_eq!(
+            reachable(&graph, "testcrate::foo::bar"),
+            ["testcrate::a", "testcrate::foo::bar"]
+        );
+    }
+
+    #[test]
+    fn chained_reexport_resolves_to_real_definition() {
+        let graph = lib(
+            "mod deep { fn helper() {} } mod inner { pub use deep::helper; } pub use inner::helper; pub fn a() { crate::helper(); }",
+        );
+        assert_eq!(
+            reachable(&graph, "testcrate::deep::helper"),
+            ["testcrate::a", "testcrate::deep::helper"]
+        );
+    }
+
+    #[test]
+    fn reexport_of_dependency_resolves() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "pub use dep_crate::Thing; pub fn a() { crate::Thing(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert_eq!(
+            reachable(&graph, "dep_crate::Thing"),
+            ["testcrate::a", "dep_crate::Thing"]
+        );
+    }
+
+    #[test]
+    fn reexported_module_resolves() {
+        let graph = lib(
+            "mod inner { pub mod sub { fn helper() {} } } pub use inner::sub; pub fn a() { crate::sub::helper(); }",
+        );
+        assert_eq!(
+            reachable(&graph, "testcrate::inner::sub::helper"),
+            ["testcrate::a", "testcrate::inner::sub::helper"]
+        );
+    }
+
+    #[test]
+    fn unresolvable_reexport_stays_unresolved() {
+        let graph = lib("pub use missing::helper; pub fn a() { crate::helper(); } fn target() {}");
+        // No wrong target was guessed: `target` is never called.
+        assert_eq!(graph.query("testcrate::target"), Reachability::Unreachable);
+        // And the call through the dead re-export is Unknown, not
+        // silently dropped.
+        assert!(matches!(
+            graph.query("testcrate::missing::helper"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn cyclic_reexport_stays_unresolved() {
+        let graph = lib(
+            "mod a { pub use crate::b::x; } mod b { pub use crate::a::x; } pub fn entry() { crate::a::x(); } fn target() {}",
+        );
+        assert_eq!(graph.query("testcrate::target"), Reachability::Unreachable);
+        assert!(matches!(
+            graph.query("testcrate::a::x"),
             Reachability::Unknown { .. }
         ));
     }
