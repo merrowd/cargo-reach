@@ -1,1 +1,1232 @@
-// Call graph construction from a cargo workspace. Filled in by builder 2.
+//! Call graph construction from a cargo workspace.
+//!
+//! The graph is built from source with `syn`: every function definition in
+//! a workspace member becomes a node keyed by its full path
+//! (`crate_name::module::fn_name`), and every call expression becomes an
+//! edge from the enclosing function to the callee. Calls that cannot be
+//! resolved statically are recorded per function instead of guessed at, so
+//! [`CallGraph::query`] can answer `Unknown` rather than lie with
+//! `Unreachable` when the edge set may be incomplete.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use cargo_metadata::{MetadataCommand, TargetKind};
+use syn::visit::{self, Visit};
+use syn::{Attribute, Expr, FnArg, Item, ItemFn, Pat, Type, UseTree, Visibility};
+
+/// Whether a function can be reached from the audited crate's entry points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reachability {
+    /// Reachable. `chain` is the call path from a root to the target,
+    /// most recent call last.
+    Reachable { chain: Vec<String> },
+    /// The target is in the graph but no path from any root reaches it.
+    Unreachable,
+    /// Could not be decided: the target is not in the graph, or a
+    /// reachable function has a call that could not be resolved
+    /// statically (dynamic dispatch, function pointer, FFI, unknown
+    /// callee), so the target may be reachable through it.
+    Unknown { reason: String },
+}
+
+/// One call site that could not be resolved to a concrete callee.
+///
+/// `candidate` is the callee name or path as written, when known. It is
+/// `None` for calls through a variable or other non-path expression, where
+/// the callee could be anything.
+#[derive(Debug, Clone)]
+struct Unresolved {
+    text: String,
+    candidate: Option<String>,
+}
+
+/// The call graph of a workspace.
+#[derive(Debug, Default)]
+pub struct CallGraph {
+    /// Resolved edges: caller path -> callee paths (sorted, deduplicated).
+    adjacency: HashMap<String, Vec<String>>,
+    /// Every known function path, including dependency functions that
+    /// workspace code calls by a resolved path.
+    nodes: HashSet<String>,
+    /// Public entry points of workspace members, plus `main`.
+    roots: HashSet<String>,
+    /// Unresolved call sites per function.
+    unresolved: HashMap<String, Vec<Unresolved>>,
+}
+
+impl CallGraph {
+    /// Build the call graph for the workspace at `manifest_path`.
+    pub fn build(manifest_path: &Path) -> Result<CallGraph> {
+        let metadata = MetadataCommand::new()
+            .manifest_path(manifest_path)
+            .exec()
+            .context("cargo metadata failed")?;
+
+        let members: HashSet<&cargo_metadata::PackageId> =
+            metadata.workspace_members.iter().collect();
+        let dep_names: HashSet<String> = metadata
+            .packages
+            .iter()
+            .filter(|p| !members.contains(&p.id))
+            .map(|p| p.name.replace('-', "_"))
+            .collect();
+
+        let mut collector = Collector::new(dep_names);
+        for package in &metadata.packages {
+            if !members.contains(&package.id) {
+                continue;
+            }
+            let crate_name = package.name.replace('-', "_");
+            for target in &package.targets {
+                let is_lib = target.kind.iter().any(|k| {
+                    matches!(
+                        k,
+                        TargetKind::Lib
+                            | TargetKind::RLib
+                            | TargetKind::DyLib
+                            | TargetKind::CDyLib
+                            | TargetKind::StaticLib
+                            | TargetKind::ProcMacro
+                    )
+                });
+                let is_bin = target.kind.iter().any(|k| matches!(k, TargetKind::Bin));
+                if !is_lib && !is_bin {
+                    continue;
+                }
+                collector.collect_target(&crate_name, target.src_path.as_std_path(), is_lib)?;
+            }
+        }
+        Ok(collector.finish())
+    }
+
+    /// Decide whether `target` (a full path like `foo::bar::baz`) is
+    /// reachable from the roots, returning the shortest witness chain.
+    pub fn query(&self, target: &str) -> Reachability {
+        let mut parent: HashMap<String, String> = HashMap::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut roots: Vec<&String> = self.roots.iter().collect();
+        roots.sort();
+        for root in roots {
+            if visited.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            if current == target {
+                break;
+            }
+            if let Some(callees) = self.adjacency.get(&current) {
+                for callee in callees {
+                    if visited.insert(callee.clone()) {
+                        parent.insert(callee.clone(), current.clone());
+                        queue.push_back(callee.clone());
+                    }
+                }
+            }
+        }
+        if visited.contains(target) {
+            let mut chain = vec![target.to_owned()];
+            let mut node = target;
+            while let Some(prev) = parent.get(node) {
+                chain.push(prev.clone());
+                node = prev;
+            }
+            chain.reverse();
+            return Reachability::Reachable { chain };
+        }
+        if !self.nodes.contains(target) {
+            return Reachability::Unknown {
+                reason: format!("{target} is not in the call graph"),
+            };
+        }
+        // The target exists but was not reached. It is only unreachable
+        // if no visited function has an unresolved call that could be a
+        // call to it.
+        for func in &visited {
+            if let Some(sites) = self.unresolved.get(func) {
+                for site in sites {
+                    match &site.candidate {
+                        None => {
+                            return Reachability::Unknown {
+                                reason: format!(
+                                    "{func} calls through a value ({}) that could reach {target}",
+                                    site.text
+                                ),
+                            };
+                        }
+                        Some(candidate) => {
+                            if candidate_matches(candidate, target) {
+                                return Reachability::Unknown {
+                                    reason: format!(
+                                        "{func} has an unresolved call to {candidate} that could reach {target}"
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Reachability::Unreachable
+    }
+
+    /// Build a graph from one source file, for tests. The source is
+    /// treated as the crate root of `crate_name`.
+    #[cfg(test)]
+    pub(crate) fn from_source(crate_name: &str, source: &str, is_lib: bool) -> CallGraph {
+        let mut collector = Collector::new(HashSet::new());
+        let file = syn::parse_file(source).expect("test source parses");
+        collector
+            .collect_items(
+                &file.items,
+                crate_name,
+                Vec::new(),
+                &ModuleScope::default(),
+                Path::new("src"),
+                is_lib,
+                false,
+            )
+            .expect("test source collects");
+        collector.finish()
+    }
+}
+
+/// A call site as found in source, before resolution.
+#[derive(Debug, Clone)]
+enum RawCall {
+    /// `a::b::c()` or `c()`.
+    Path { segments: Vec<String>, text: String },
+    /// `x.method()` or `self.method()`.
+    Method { name: String, self_receiver: bool },
+    /// A call through a variable, field, or other non-path expression.
+    Other { text: String },
+}
+
+/// Everything recorded about one function definition.
+#[derive(Debug, Clone)]
+struct FnInfo {
+    path: String,
+    module_path: Vec<String>,
+    scope: ModuleScope,
+    impl_type: Option<String>,
+    is_pub: bool,
+    is_test: bool,
+    is_main: bool,
+    is_lib: bool,
+    calls: Vec<RawCall>,
+    has_dyn: bool,
+}
+
+/// The `use` items and `extern` declarations in scope in one module.
+#[derive(Debug, Clone, Default)]
+struct ModuleScope {
+    /// Alias -> full path, e.g. `foo` -> `dep_crate::foo`.
+    imports: HashMap<String, String>,
+    /// Glob import prefixes, e.g. `dep_crate::module`.
+    globs: Vec<String>,
+    /// Names declared in `extern` blocks in this module.
+    extern_fns: HashSet<String>,
+}
+
+/// First pass: walk workspace source and record functions and raw calls.
+struct Collector {
+    dep_names: HashSet<String>,
+    fns: Vec<FnInfo>,
+    fn_index: HashMap<String, usize>,
+    type_names: HashSet<String>,
+    visited_files: HashSet<(String, PathBuf)>,
+}
+
+impl Collector {
+    fn new(dep_names: HashSet<String>) -> Collector {
+        Collector {
+            dep_names,
+            fns: Vec::new(),
+            fn_index: HashMap::new(),
+            type_names: HashSet::new(),
+            visited_files: HashSet::new(),
+        }
+    }
+
+    fn collect_target(&mut self, crate_name: &str, src_path: &Path, is_lib: bool) -> Result<()> {
+        if !self
+            .visited_files
+            .insert((crate_name.to_owned(), src_path.to_path_buf()))
+        {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(src_path)
+            .with_context(|| format!("cannot read {}", src_path.display()))?;
+        let file = syn::parse_file(&text)
+            .with_context(|| format!("cannot parse {}", src_path.display()))?;
+        let dir = src_path.parent().unwrap_or(Path::new(""));
+        self.collect_items(
+            &file.items,
+            crate_name,
+            Vec::new(),
+            &ModuleScope::default(),
+            dir,
+            is_lib,
+            false,
+        )
+    }
+
+    fn collect_file(
+        &mut self,
+        crate_name: &str,
+        path: &Path,
+        module_path: Vec<String>,
+        is_lib: bool,
+        test_only: bool,
+    ) -> Result<()> {
+        if !self
+            .visited_files
+            .insert((crate_name.to_owned(), path.to_path_buf()))
+        {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let file =
+            syn::parse_file(&text).with_context(|| format!("cannot parse {}", path.display()))?;
+        // Submodules of this file live beside it, unless it is mod.rs.
+        let dir = if path.file_name().is_some_and(|n| n == "mod.rs") {
+            path.parent().unwrap_or(Path::new("")).to_path_buf()
+        } else {
+            path.with_extension("")
+        };
+        self.collect_items(
+            &file.items,
+            crate_name,
+            module_path,
+            &ModuleScope::default(),
+            &dir,
+            is_lib,
+            test_only,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_items(
+        &mut self,
+        items: &[Item],
+        crate_name: &str,
+        module_path: Vec<String>,
+        scope: &ModuleScope,
+        dir: &Path,
+        is_lib: bool,
+        test_only: bool,
+    ) -> Result<()> {
+        // `use` items apply to the whole module regardless of position,
+        // so gather them before analysing any function.
+        let mut scope = scope.clone();
+        for item in items {
+            match item {
+                Item::Use(item_use) => {
+                    let mut prefix = Vec::new();
+                    add_use_tree(
+                        &item_use.tree,
+                        &mut prefix,
+                        &mut scope,
+                        crate_name,
+                        &module_path,
+                    );
+                }
+                Item::ForeignMod(foreign) => {
+                    for foreign_item in &foreign.items {
+                        if let syn::ForeignItem::Fn(f) = foreign_item {
+                            scope.extern_fns.insert(f.sig.ident.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for item in items {
+            match item {
+                Item::Use(_) | Item::ForeignMod(_) => {}
+                Item::Mod(item_mod) => {
+                    let name = item_mod.ident.to_string();
+                    let mut child_path = module_path.clone();
+                    child_path.push(name.clone());
+                    let child_test_only = test_only || has_cfg_test(&item_mod.attrs);
+                    match &item_mod.content {
+                        Some((_, items)) => {
+                            self.collect_items(
+                                items,
+                                crate_name,
+                                child_path,
+                                &ModuleScope::default(),
+                                dir,
+                                is_lib,
+                                child_test_only,
+                            )?;
+                        }
+                        None => {
+                            let path_attr = item_mod.attrs.iter().find_map(path_attr_value);
+                            let file = resolve_mod_file(dir, &name, path_attr.as_deref())
+                                .ok_or_else(|| anyhow!("cannot find module file for `{name}`"))?;
+                            self.collect_file(
+                                crate_name,
+                                &file,
+                                child_path,
+                                is_lib,
+                                child_test_only,
+                            )?;
+                        }
+                    }
+                }
+                Item::Fn(item_fn) => {
+                    let (info, nested) = analyze_fn(
+                        item_fn,
+                        crate_name,
+                        &module_path,
+                        &scope,
+                        None,
+                        is_lib,
+                        test_only || has_cfg_test(&item_fn.attrs),
+                        None,
+                    );
+                    self.add_fn(info);
+                    for nested_fn in nested {
+                        self.add_fn(nested_fn);
+                    }
+                }
+                Item::Impl(item_impl) => {
+                    let type_name = type_path_name(&item_impl.self_ty);
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            let (info, nested) = analyze_fn(
+                                &ItemFn {
+                                    attrs: method.attrs.clone(),
+                                    vis: method.vis.clone(),
+                                    sig: method.sig.clone(),
+                                    block: Box::new(method.block.clone()),
+                                },
+                                crate_name,
+                                &module_path,
+                                &scope,
+                                type_name.clone(),
+                                is_lib,
+                                test_only,
+                                None,
+                            );
+                            self.add_fn(info);
+                            for nested_fn in nested {
+                                self.add_fn(nested_fn);
+                            }
+                        }
+                    }
+                }
+                Item::Trait(item_trait) => {
+                    let trait_name = item_trait.ident.to_string();
+                    self.type_names.insert(trait_name.clone());
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            if let Some(block) = &method.default {
+                                let (info, nested) = analyze_fn(
+                                    &ItemFn {
+                                        attrs: method.attrs.clone(),
+                                        vis: Visibility::Inherited,
+                                        sig: method.sig.clone(),
+                                        block: Box::new(block.clone()),
+                                    },
+                                    crate_name,
+                                    &module_path,
+                                    &scope,
+                                    Some(trait_name.clone()),
+                                    is_lib,
+                                    test_only,
+                                    None,
+                                );
+                                self.add_fn(info);
+                                for nested_fn in nested {
+                                    self.add_fn(nested_fn);
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Struct(item_struct) => {
+                    self.type_names.insert(item_struct.ident.to_string());
+                }
+                Item::Enum(item_enum) => {
+                    self.type_names.insert(item_enum.ident.to_string());
+                }
+                Item::Union(item_union) => {
+                    self.type_names.insert(item_union.ident.to_string());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn add_fn(&mut self, info: FnInfo) {
+        if let Some(&idx) = self.fn_index.get(&info.path) {
+            let existing = &mut self.fns[idx];
+            existing.calls.extend(info.calls);
+            existing.is_pub |= info.is_pub;
+            existing.is_lib |= info.is_lib;
+            existing.has_dyn |= info.has_dyn;
+            return;
+        }
+        self.fn_index.insert(info.path.clone(), self.fns.len());
+        self.fns.push(info);
+    }
+
+    fn finish(self) -> CallGraph {
+        let mut nodes: HashSet<String> = self.fns.iter().map(|f| f.path.clone()).collect();
+        let mut by_last: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_last_two: HashMap<String, Vec<String>> = HashMap::new();
+        for path in &nodes {
+            let parts: Vec<&str> = path.split("::").collect();
+            if let Some(last) = parts.last() {
+                by_last
+                    .entry(last.to_string())
+                    .or_default()
+                    .push(path.clone());
+            }
+            if parts.len() >= 2 {
+                let key = parts[parts.len() - 2..].join("::");
+                by_last_two.entry(key).or_default().push(path.clone());
+            }
+        }
+
+        let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+        let mut unresolved: HashMap<String, Vec<Unresolved>> = HashMap::new();
+        let mut roots: HashSet<String> = HashSet::new();
+        for func in &self.fns {
+            if func.is_lib && func.is_pub && !func.is_test {
+                roots.insert(func.path.clone());
+            }
+            if !func.is_lib && func.is_main && !func.is_test {
+                roots.insert(func.path.clone());
+            }
+            for call in &func.calls {
+                match resolve_call(
+                    call,
+                    func,
+                    &nodes,
+                    &by_last,
+                    &by_last_two,
+                    &self.type_names,
+                    &self.dep_names,
+                ) {
+                    Resolved::Target(target) => {
+                        nodes.insert(target.clone());
+                        adjacency.entry(func.path.clone()).or_default().push(target);
+                    }
+                    Resolved::Unresolved(site) => {
+                        unresolved.entry(func.path.clone()).or_default().push(site);
+                    }
+                }
+            }
+        }
+        for callees in adjacency.values_mut() {
+            callees.sort();
+            callees.dedup();
+        }
+        CallGraph {
+            adjacency,
+            nodes,
+            roots,
+            unresolved,
+        }
+    }
+}
+
+enum Resolved {
+    Target(String),
+    Unresolved(Unresolved),
+}
+
+fn resolve_call(
+    call: &RawCall,
+    func: &FnInfo,
+    nodes: &HashSet<String>,
+    by_last: &HashMap<String, Vec<String>>,
+    by_last_two: &HashMap<String, Vec<String>>,
+    type_names: &HashSet<String>,
+    dep_names: &HashSet<String>,
+) -> Resolved {
+    match call {
+        RawCall::Other { text } => Resolved::Unresolved(Unresolved {
+            text: text.clone(),
+            candidate: None,
+        }),
+        RawCall::Method {
+            name,
+            self_receiver,
+        } => {
+            // A method call on a trait object can land on any
+            // implementation, so it never resolves to one target.
+            if func.has_dyn {
+                return Resolved::Unresolved(Unresolved {
+                    text: format!("{name}()"),
+                    candidate: Some(name.clone()),
+                });
+            }
+            if *self_receiver {
+                if let Some(ty) = &func.impl_type {
+                    let key = format!("{ty}::{name}");
+                    if let Some(paths) = by_last_two.get(&key) {
+                        if paths.len() == 1 {
+                            return Resolved::Target(paths[0].clone());
+                        }
+                    }
+                }
+            }
+            match by_last.get(name.as_str()) {
+                Some(paths) if paths.len() == 1 => Resolved::Target(paths[0].clone()),
+                _ => Resolved::Unresolved(Unresolved {
+                    text: format!("{name}()"),
+                    candidate: Some(name.clone()),
+                }),
+            }
+        }
+        RawCall::Path { segments, text } => {
+            let crate_name = func.path.split("::").next().unwrap_or("");
+            let first = segments.first().map(String::as_str).unwrap_or("");
+            let rest = &segments[1..];
+
+            let join = |parts: &[String]| parts.join("::");
+            let mut tries: Vec<String> = Vec::new();
+            if first == "crate" {
+                let mut parts = vec![crate_name.to_owned()];
+                parts.extend(rest.iter().cloned());
+                tries.push(join(&parts));
+            } else if first == "self" {
+                let mut parts = vec![crate_name.to_owned()];
+                parts.extend(func.module_path.iter().cloned());
+                parts.extend(rest.iter().cloned());
+                tries.push(join(&parts));
+            } else if first == "super" {
+                let mut parts = vec![crate_name.to_owned()];
+                if !func.module_path.is_empty() {
+                    parts.extend(
+                        func.module_path[..func.module_path.len() - 1]
+                            .iter()
+                            .cloned(),
+                    );
+                }
+                parts.extend(rest.iter().cloned());
+                tries.push(join(&parts));
+            } else if first == crate_name {
+                tries.push(text.clone());
+            }
+            // A call to a function in another workspace member, or to a
+            // fully qualified local path as written.
+            if nodes.contains(text) {
+                return Resolved::Target(text.clone());
+            }
+            for candidate in &tries {
+                if nodes.contains(candidate) {
+                    return Resolved::Target(candidate.clone());
+                }
+            }
+            // Imported name: `use dep::foo;` then `foo()`.
+            if let Some(base) = func.scope.imports.get(first) {
+                let mut parts = vec![base.clone()];
+                parts.extend(rest.iter().cloned());
+                let expanded = join(&parts);
+                if nodes.contains(&expanded) {
+                    return Resolved::Target(expanded);
+                }
+                if is_dep_path(&expanded, dep_names) {
+                    return Resolved::Target(expanded);
+                }
+            }
+            // Unqualified call: try the crate root, then the current module.
+            let mut root_parts = vec![crate_name.to_owned()];
+            root_parts.extend(segments.iter().cloned());
+            let at_root = join(&root_parts);
+            if nodes.contains(&at_root) {
+                return Resolved::Target(at_root);
+            }
+            let mut mod_parts = vec![crate_name.to_owned()];
+            mod_parts.extend(func.module_path.iter().cloned());
+            mod_parts.extend(segments.iter().cloned());
+            let in_module = join(&mod_parts);
+            if nodes.contains(&in_module) {
+                return Resolved::Target(in_module);
+            }
+            // Glob import: `use foo::*;` then `bar()`.
+            for glob in &func.scope.globs {
+                let expanded = format!("{glob}::{text}");
+                if nodes.contains(&expanded) {
+                    return Resolved::Target(expanded);
+                }
+            }
+            // A call into a dependency crate by its crate name.
+            if dep_names.contains(first) {
+                return Resolved::Target(text.clone());
+            }
+            // A call through a local type: `Foo::bar()` where `Foo` is a
+            // struct, enum, or trait defined in this workspace.
+            if type_names.contains(first) && segments.len() >= 2 {
+                let key = segments[segments.len() - 2..].join("::");
+                if let Some(paths) = by_last_two.get(&key) {
+                    if paths.len() == 1 {
+                        return Resolved::Target(paths[0].clone());
+                    }
+                }
+            }
+            // Last resort: one function in the whole workspace with this
+            // path suffix.
+            let suffix_hits: Vec<&String> = if segments.len() == 1 {
+                by_last
+                    .get(&segments[0])
+                    .map(|v| v.iter().collect())
+                    .unwrap_or_default()
+            } else if segments.len() == 2 {
+                by_last_two
+                    .get(&segments.join("::"))
+                    .map(|v| v.iter().collect())
+                    .unwrap_or_default()
+            } else {
+                nodes
+                    .iter()
+                    .filter(|p| p.ends_with(&format!("::{text}")))
+                    .collect()
+            };
+            if suffix_hits.len() == 1 {
+                return Resolved::Target(suffix_hits[0].clone());
+            }
+            // Calls to `extern "C"` declarations are foreign calls.
+            if segments.len() == 1 && func.scope.extern_fns.contains(&segments[0]) {
+                return Resolved::Unresolved(Unresolved {
+                    text: text.clone(),
+                    candidate: Some(text.clone()),
+                });
+            }
+            Resolved::Unresolved(Unresolved {
+                text: text.clone(),
+                candidate: Some(text.clone()),
+            })
+        }
+    }
+}
+
+fn is_dep_path(path: &str, dep_names: &HashSet<String>) -> bool {
+    path.split("::")
+        .next()
+        .is_some_and(|first| dep_names.contains(first))
+}
+
+/// Whether an unresolved call written as `candidate` could be a call to
+/// `target`: same path, same suffix, or same final segment.
+fn candidate_matches(candidate: &str, target: &str) -> bool {
+    if target == candidate || target.ends_with(&format!("::{candidate}")) {
+        return true;
+    }
+    let target_last = target.rsplit("::").next().unwrap_or(target);
+    let candidate_last = candidate.rsplit("::").next().unwrap_or(candidate);
+    target_last == candidate_last
+}
+
+/// Analyse one function definition: record its path, visibility, and the
+/// calls in its body. Nested functions are returned separately.
+/// `parent_path` is set for a function nested inside another function, in
+/// which case its path is the enclosing path plus its name.
+#[allow(clippy::too_many_arguments)]
+fn analyze_fn(
+    item_fn: &ItemFn,
+    crate_name: &str,
+    module_path: &[String],
+    scope: &ModuleScope,
+    impl_type: Option<String>,
+    is_lib: bool,
+    test_only: bool,
+    parent_path: Option<&str>,
+) -> (FnInfo, Vec<FnInfo>) {
+    let name = item_fn.sig.ident.to_string();
+    let path = match parent_path {
+        Some(parent) => format!("{parent}::{name}"),
+        None => {
+            let mut parts: Vec<String> = vec![crate_name.to_owned()];
+            parts.extend(module_path.iter().cloned());
+            if let Some(ty) = &impl_type {
+                parts.push(ty.clone());
+            }
+            parts.push(name.clone());
+            parts.join("::")
+        }
+    };
+
+    let is_pub = matches!(item_fn.vis, Visibility::Public(_));
+    let is_test = item_fn
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("test"));
+    let is_main =
+        parent_path.is_none() && impl_type.is_none() && module_path.is_empty() && name == "main";
+
+    let mut visitor = FnVisitor {
+        own_path: path.clone(),
+        crate_name: crate_name.to_owned(),
+        module_path: module_path.to_vec(),
+        scope: scope.clone(),
+        impl_type: impl_type.clone(),
+        is_lib,
+        calls: Vec::new(),
+        has_dyn: false,
+        locals: item_fn
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|arg| match arg {
+                FnArg::Typed(pat) => Some(pat_idents(&pat.pat)),
+                FnArg::Receiver(_) => None,
+            })
+            .flatten()
+            .collect(),
+        pending: Vec::new(),
+    };
+    // Visit the signature types (where `dyn Trait` usually appears) and
+    // the body. The body visitor handles nested functions itself.
+    visit::visit_generics(&mut visitor, &item_fn.sig.generics);
+    for arg in &item_fn.sig.inputs {
+        if let FnArg::Typed(pat) = arg {
+            visitor.visit_type(&pat.ty);
+        }
+    }
+    if let syn::ReturnType::Type(_, ty) = &item_fn.sig.output {
+        visitor.visit_type(ty);
+    }
+    visit::visit_block(&mut visitor, &item_fn.block);
+
+    let info = FnInfo {
+        path,
+        module_path: module_path.to_vec(),
+        scope: scope.clone(),
+        impl_type,
+        is_pub,
+        is_test: is_test || test_only,
+        is_main,
+        is_lib,
+        calls: visitor.calls,
+        has_dyn: visitor.has_dyn,
+    };
+    (info, visitor.pending)
+}
+
+/// Visitor over one function body, collecting calls and `dyn` use.
+struct FnVisitor {
+    own_path: String,
+    crate_name: String,
+    module_path: Vec<String>,
+    scope: ModuleScope,
+    impl_type: Option<String>,
+    is_lib: bool,
+    calls: Vec<RawCall>,
+    has_dyn: bool,
+    locals: HashSet<String>,
+    pending: Vec<FnInfo>,
+}
+
+impl<'ast> Visit<'ast> for FnVisitor {
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        match node.func.as_ref() {
+            Expr::Path(path) if path.qself.is_none() => {
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if segments.len() == 1 && self.locals.contains(&segments[0]) {
+                    self.calls.push(RawCall::Other {
+                        text: segments[0].clone(),
+                    });
+                } else {
+                    self.calls.push(RawCall::Path {
+                        text: segments.join("::"),
+                        segments,
+                    });
+                }
+            }
+            Expr::Path(path) => {
+                // `<T as Trait>::method()`: the trait method name is the
+                // only part known statically.
+                let name = path
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                self.calls.push(RawCall::Method {
+                    name,
+                    self_receiver: false,
+                });
+            }
+            _ => {
+                self.calls.push(RawCall::Other {
+                    text: "non-path callee".to_owned(),
+                });
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let self_receiver = matches!(
+            node.receiver.as_ref(),
+            Expr::Path(p)
+                if p.qself.is_none()
+                    && p.path.segments.len() == 1
+                    && p.path.segments[0].ident == "self"
+        );
+        self.calls.push(RawCall::Method {
+            name: node.method.to_string(),
+            self_receiver,
+        });
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_type_trait_object(&mut self, node: &'ast syn::TypeTraitObject) {
+        self.has_dyn = true;
+        visit::visit_type_trait_object(self, node);
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        for ident in pat_idents(&node.pat) {
+            self.locals.insert(ident);
+        }
+        visit::visit_local(self, node);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let mut added = Vec::new();
+        for pat in &node.inputs {
+            for ident in pat_idents(pat) {
+                if self.locals.insert(ident.clone()) {
+                    added.push(ident);
+                }
+            }
+        }
+        visit::visit_expr_closure(self, node);
+        for ident in added {
+            self.locals.remove(&ident);
+        }
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        let (info, mut nested) = analyze_fn(
+            node,
+            &self.crate_name,
+            &self.module_path,
+            &self.scope,
+            self.impl_type.clone(),
+            self.is_lib,
+            false,
+            Some(&self.own_path),
+        );
+        self.pending.append(&mut nested);
+        self.pending.push(info);
+    }
+}
+
+/// All binding idents in a pattern.
+fn pat_idents(pat: &Pat) -> Vec<String> {
+    let mut idents = Vec::new();
+    match pat {
+        Pat::Ident(pat_ident) => idents.push(pat_ident.ident.to_string()),
+        Pat::Reference(pat_ref) => idents.extend(pat_idents(&pat_ref.pat)),
+        Pat::Tuple(pat_tuple) => {
+            for elem in &pat_tuple.elems {
+                idents.extend(pat_idents(elem));
+            }
+        }
+        Pat::TupleStruct(pat_tuple) => {
+            for elem in &pat_tuple.elems {
+                idents.extend(pat_idents(elem));
+            }
+        }
+        Pat::Struct(pat_struct) => {
+            for field in &pat_struct.fields {
+                idents.extend(pat_idents(&field.pat));
+            }
+        }
+        Pat::Slice(pat_slice) => {
+            for elem in &pat_slice.elems {
+                idents.extend(pat_idents(elem));
+            }
+        }
+        Pat::Or(pat_or) => {
+            for case in &pat_or.cases {
+                idents.extend(pat_idents(case));
+            }
+        }
+        Pat::Type(pat_type) => idents.extend(pat_idents(&pat_type.pat)),
+        _ => {}
+    }
+    idents
+}
+
+/// The last segment of a `Type::Path`, e.g. `Foo` for `Foo` or `a::Foo`.
+fn type_path_name(ty: &Type) -> Option<String> {
+    if let Type::Path(type_path) = ty {
+        type_path.path.segments.last().map(|s| s.ident.to_string())
+    } else {
+        None
+    }
+}
+
+fn has_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .meta
+                .require_list()
+                .map(|list| list.tokens.to_string().contains("test"))
+                .unwrap_or(false)
+    })
+}
+
+/// The string value of `#[path = "..."]`, if present.
+fn path_attr_value(attr: &Attribute) -> Option<String> {
+    if !attr.path().is_ident("path") {
+        return None;
+    }
+    if let syn::Meta::NameValue(name_value) = &attr.meta {
+        if let Expr::Lit(expr_lit) = &name_value.value {
+            if let syn::Lit::Str(lit) = &expr_lit.lit {
+                return Some(lit.value());
+            }
+        }
+    }
+    None
+}
+
+/// Find the file for `mod name;` declared in directory `dir`.
+fn resolve_mod_file(dir: &Path, name: &str, path_attr: Option<&str>) -> Option<PathBuf> {
+    if let Some(attr) = path_attr {
+        let candidate = dir.join(attr);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let with_mod = candidate.join("mod.rs");
+        if with_mod.is_file() {
+            return Some(with_mod);
+        }
+        return None;
+    }
+    let direct = dir.join(format!("{name}.rs"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let nested = dir.join(name).join("mod.rs");
+    if nested.is_file() {
+        return Some(nested);
+    }
+    None
+}
+
+/// Record one `use` tree into the module scope.
+fn add_use_tree(
+    tree: &UseTree,
+    prefix: &mut Vec<String>,
+    scope: &mut ModuleScope,
+    crate_name: &str,
+    module_path: &[String],
+) {
+    match tree {
+        UseTree::Path(use_path) => {
+            prefix.push(use_path.ident.to_string());
+            add_use_tree(&use_path.tree, prefix, scope, crate_name, module_path);
+            prefix.pop();
+        }
+        UseTree::Name(use_name) => {
+            let resolved = resolve_use_prefix(prefix, crate_name, module_path);
+            if use_name.ident == "self" {
+                if let Some(last) = resolved.last() {
+                    let alias = last.clone();
+                    scope.imports.insert(alias, resolved.join("::"));
+                }
+                return;
+            }
+            let mut full = resolved;
+            full.push(use_name.ident.to_string());
+            scope
+                .imports
+                .insert(use_name.ident.to_string(), full.join("::"));
+        }
+        UseTree::Rename(use_rename) => {
+            let mut full = resolve_use_prefix(prefix, crate_name, module_path);
+            full.push(use_rename.ident.to_string());
+            scope
+                .imports
+                .insert(use_rename.rename.to_string(), full.join("::"));
+        }
+        UseTree::Glob(_) => {
+            let full = resolve_use_prefix(prefix, crate_name, module_path);
+            scope.globs.push(full.join("::"));
+        }
+        UseTree::Group(use_group) => {
+            for item in &use_group.items {
+                add_use_tree(item, prefix, scope, crate_name, module_path);
+            }
+        }
+    }
+}
+
+/// Resolve a `use` prefix, expanding a leading `crate`/`self`/`super`.
+fn resolve_use_prefix(prefix: &[String], crate_name: &str, module_path: &[String]) -> Vec<String> {
+    match prefix.first().map(String::as_str) {
+        Some("crate") => {
+            let mut out = vec![crate_name.to_owned()];
+            out.extend(prefix[1..].iter().cloned());
+            out
+        }
+        Some("self") => {
+            let mut out = vec![crate_name.to_owned()];
+            out.extend(module_path.iter().cloned());
+            out.extend(prefix[1..].iter().cloned());
+            out
+        }
+        Some("super") => {
+            let mut out = vec![crate_name.to_owned()];
+            if !module_path.is_empty() {
+                out.extend(module_path[..module_path.len() - 1].iter().cloned());
+            }
+            out.extend(prefix[1..].iter().cloned());
+            out
+        }
+        _ => prefix.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lib(src: &str) -> CallGraph {
+        CallGraph::from_source("testcrate", src, true)
+    }
+
+    fn reachable(graph: &CallGraph, target: &str) -> Vec<String> {
+        match graph.query(target) {
+            Reachability::Reachable { chain } => chain,
+            other => panic!("expected Reachable for {target}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn free_function_chain() {
+        let graph = lib("pub fn a() { b(); } fn b() { c(); } fn c() {} fn dead() {}");
+        assert_eq!(
+            reachable(&graph, "testcrate::c"),
+            ["testcrate::a", "testcrate::b", "testcrate::c"]
+        );
+        assert_eq!(graph.query("testcrate::dead"), Reachability::Unreachable);
+        assert_eq!(
+            graph.query("testcrate::a"),
+            Reachability::Reachable {
+                chain: vec!["testcrate::a".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn test_functions_are_not_roots() {
+        let graph = lib("#[test] fn check() { helper(); } fn helper() {} pub fn api() {}");
+        assert_eq!(graph.query("testcrate::helper"), Reachability::Unreachable);
+        assert_eq!(reachable(&graph, "testcrate::api"), ["testcrate::api"]);
+    }
+
+    #[test]
+    fn bin_main_is_a_root() {
+        let graph = CallGraph::from_source("testcrate", "fn main() { run(); } fn run() {}", false);
+        assert_eq!(
+            reachable(&graph, "testcrate::run"),
+            ["testcrate::main", "testcrate::run"]
+        );
+    }
+
+    #[test]
+    fn module_paths_and_use_imports() {
+        let graph =
+            lib("mod inner { fn helper() {} } use crate::inner::helper; pub fn a() { helper(); }");
+        assert_eq!(
+            reachable(&graph, "testcrate::inner::helper"),
+            ["testcrate::a", "testcrate::inner::helper"]
+        );
+    }
+
+    #[test]
+    fn method_call_with_one_impl_resolves() {
+        let graph = lib(
+            "pub struct Foo; impl Foo { fn work(&self) {} fn run(&self) { self.work(); } } pub fn a(f: &Foo) { f.run(); }",
+        );
+        assert_eq!(
+            reachable(&graph, "testcrate::Foo::work"),
+            [
+                "testcrate::a",
+                "testcrate::Foo::run",
+                "testcrate::Foo::work"
+            ]
+        );
+    }
+
+    #[test]
+    fn dyn_dispatch_is_unknown_not_unreachable() {
+        let graph = lib("trait Speak { fn speak(&self); } struct Cat; struct Dog;
+             impl Speak for Cat { fn speak(&self) {} }
+             impl Speak for Dog { fn speak(&self) {} }
+             fn via_dyn(s: &dyn Speak) { s.speak(); }
+             pub fn entry() { via_dyn(&Cat); } fn dead() {}");
+        assert!(matches!(
+            graph.query("testcrate::Cat::speak"),
+            Reachability::Unknown { .. }
+        ));
+        assert!(matches!(
+            graph.query("testcrate::Dog::speak"),
+            Reachability::Unknown { .. }
+        ));
+        assert_eq!(graph.query("testcrate::dead"), Reachability::Unreachable);
+    }
+
+    #[test]
+    fn fn_pointer_call_taints_the_caller() {
+        let graph = lib("pub fn entry(f: fn()) { f(); } fn dead() {}");
+        assert!(matches!(
+            graph.query("testcrate::dead"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn unresolved_named_call_can_hide_the_target() {
+        let graph = lib("mod inner { fn foo() {} } pub fn entry() { other::foo(); }");
+        // `other::foo` cannot be resolved, and its final segment matches
+        // the target, so the target may be reached through it.
+        assert!(matches!(
+            graph.query("testcrate::inner::foo"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_target_is_unknown() {
+        let graph = lib("pub fn a() {}");
+        assert!(matches!(
+            graph.query("testcrate::nope"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn extern_fn_call_is_unresolved() {
+        let graph =
+            lib("extern \"C\" { fn ffi_thing(); } pub fn entry() { ffi_thing(); } fn dead() {}");
+        assert_eq!(graph.query("testcrate::dead"), Reachability::Unreachable);
+        assert!(matches!(
+            graph.query("testcrate::ffi_thing"),
+            Reachability::Unknown { .. }
+        ));
+    }
+}
