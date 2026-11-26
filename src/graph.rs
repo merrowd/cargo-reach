@@ -24,10 +24,9 @@ pub enum Reachability {
     Reachable { chain: Vec<String> },
     /// The target is in the graph but no path from any root reaches it.
     Unreachable,
-    /// Could not be decided: the target is not in the graph, or a
-    /// reachable function has a call that could not be resolved
-    /// statically (dynamic dispatch, function pointer, FFI, unknown
-    /// callee), so the target may be reachable through it.
+    /// Could not be decided: a reachable function has a call that could
+    /// not be resolved statically (dynamic dispatch, function pointer,
+    /// FFI, unknown callee), so the target may be reachable through it.
     Unknown { reason: String },
 }
 
@@ -47,9 +46,6 @@ struct Unresolved {
 pub struct CallGraph {
     /// Resolved edges: caller path -> callee paths (sorted, deduplicated).
     adjacency: HashMap<String, Vec<String>>,
-    /// Every known function path, including dependency functions that
-    /// workspace code calls by a resolved path.
-    nodes: HashSet<String>,
     /// Public entry points of workspace members, plus `main`.
     roots: HashSet<String>,
     /// Unresolved call sites per function.
@@ -104,6 +100,40 @@ impl CallGraph {
     /// Decide whether `target` (a full path like `foo::bar::baz`) is
     /// reachable from the roots, returning the shortest witness chain.
     pub fn query(&self, target: &str) -> Reachability {
+        let (visited, parent) = self.bfs();
+        if visited.contains(target) {
+            let mut chain = vec![target.to_owned()];
+            let mut node = target;
+            while let Some(prev) = parent.get(node) {
+                chain.push(prev.clone());
+                node = prev;
+            }
+            chain.reverse();
+            return Reachability::Reachable { chain };
+        }
+        if let Some(reason) = self.hidden_by_unresolved(&visited, target) {
+            return Reachability::Unknown { reason };
+        }
+        // The target was not reached and no visited function has an
+        // unresolved call that could be a call to it. That holds whether
+        // or not the target is a node in the graph: a dependency function
+        // only becomes a node when workspace code calls it by a resolved
+        // path, so a missing node means no such call exists.
+        Reachability::Unreachable
+    }
+
+    /// Whether any function in `crate_name` is reachable from the roots.
+    /// Used for advisories with no affected-function data, where only
+    /// crate-level reachability can be decided.
+    pub fn crate_reachable(&self, crate_name: &str) -> bool {
+        let (visited, _) = self.bfs();
+        let prefix = format!("{crate_name}::");
+        visited.iter().any(|node| node.starts_with(&prefix))
+    }
+
+    /// Breadth-first walk from the roots. Returns the visited set and
+    /// the parent map used to rebuild witness chains.
+    fn bfs(&self) -> (HashSet<String>, HashMap<String, String>) {
         let mut parent: HashMap<String, String> = HashMap::new();
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
@@ -115,9 +145,6 @@ impl CallGraph {
             }
         }
         while let Some(current) = queue.pop_front() {
-            if current == target {
-                break;
-            }
             if let Some(callees) = self.adjacency.get(&current) {
                 for callee in callees {
                     if visited.insert(callee.clone()) {
@@ -127,57 +154,54 @@ impl CallGraph {
                 }
             }
         }
-        if visited.contains(target) {
-            let mut chain = vec![target.to_owned()];
-            let mut node = target;
-            while let Some(prev) = parent.get(node) {
-                chain.push(prev.clone());
-                node = prev;
-            }
-            chain.reverse();
-            return Reachability::Reachable { chain };
-        }
-        if !self.nodes.contains(target) {
-            return Reachability::Unknown {
-                reason: format!("{target} is not in the call graph"),
-            };
-        }
-        // The target exists but was not reached. It is only unreachable
-        // if no visited function has an unresolved call that could be a
-        // call to it.
-        for func in &visited {
+        (visited, parent)
+    }
+
+    /// If any visited function has an unresolved call that could be a
+    /// call to `target`, the reason why the target may still be
+    /// reachable through it.
+    fn hidden_by_unresolved(&self, visited: &HashSet<String>, target: &str) -> Option<String> {
+        for func in visited {
             if let Some(sites) = self.unresolved.get(func) {
                 for site in sites {
                     match &site.candidate {
                         None => {
-                            return Reachability::Unknown {
-                                reason: format!(
-                                    "{func} calls through a value ({}) that could reach {target}",
-                                    site.text
-                                ),
-                            };
+                            return Some(format!(
+                                "{func} calls through a value ({}) that could reach {target}",
+                                site.text
+                            ));
                         }
                         Some(candidate) => {
                             if candidate_matches(candidate, target) {
-                                return Reachability::Unknown {
-                                    reason: format!(
-                                        "{func} has an unresolved call to {candidate} that could reach {target}"
-                                    ),
-                                };
+                                return Some(format!(
+                                    "{func} has an unresolved call to {candidate} that could reach {target}"
+                                ));
                             }
                         }
                     }
                 }
             }
         }
-        Reachability::Unreachable
+        None
     }
 
     /// Build a graph from one source file, for tests. The source is
     /// treated as the crate root of `crate_name`.
     #[cfg(test)]
     pub(crate) fn from_source(crate_name: &str, source: &str, is_lib: bool) -> CallGraph {
-        let mut collector = Collector::new(HashSet::new());
+        Self::from_source_deps(crate_name, source, is_lib, &[])
+    }
+
+    /// Like `from_source`, but with dependency crate names registered,
+    /// so calls into those crates resolve.
+    #[cfg(test)]
+    pub(crate) fn from_source_deps(
+        crate_name: &str,
+        source: &str,
+        is_lib: bool,
+        deps: &[&str],
+    ) -> CallGraph {
+        let mut collector = Collector::new(deps.iter().map(|d| d.to_string()).collect());
         let file = syn::parse_file(source).expect("test source parses");
         collector
             .collect_items(
@@ -199,8 +223,14 @@ impl CallGraph {
 enum RawCall {
     /// `a::b::c()` or `c()`.
     Path { segments: Vec<String>, text: String },
-    /// `x.method()` or `self.method()`.
-    Method { name: String, self_receiver: bool },
+    /// `x.method()` or `self.method()`. `receiver_type` is the last
+    /// segment of the receiver's type when known from a binding or
+    /// parameter ascription, e.g. `SmallVec` for `let v: SmallVec = ...`.
+    Method {
+        name: String,
+        self_receiver: bool,
+        receiver_type: Option<String>,
+    },
     /// A call through a variable, field, or other non-path expression.
     Other { text: String },
 }
@@ -532,7 +562,6 @@ impl Collector {
         }
         CallGraph {
             adjacency,
-            nodes,
             roots,
             unresolved,
         }
@@ -561,6 +590,7 @@ fn resolve_call(
         RawCall::Method {
             name,
             self_receiver,
+            receiver_type,
         } => {
             // A method call on a trait object can land on any
             // implementation, so it never resolves to one target.
@@ -572,6 +602,25 @@ fn resolve_call(
             }
             if *self_receiver {
                 if let Some(ty) = &func.impl_type {
+                    let key = format!("{ty}::{name}");
+                    if let Some(paths) = by_last_two.get(&key) {
+                        if paths.len() == 1 {
+                            return Resolved::Target(paths[0].clone());
+                        }
+                    }
+                }
+            }
+            // A method call on a local of a known type resolves through
+            // the type's import: `let v: SmallVec = ...; v.insert_many()`
+            // with `use smallvec::SmallVec` is a call to
+            // `smallvec::SmallVec::insert_many`.
+            if let Some(ty) = receiver_type {
+                if let Some(base) = func.scope.imports.get(ty) {
+                    let candidate = format!("{base}::{name}");
+                    if nodes.contains(&candidate) || is_dep_path(&candidate, dep_names) {
+                        return Resolved::Target(candidate);
+                    }
+                } else if type_names.contains(ty) {
                     let key = format!("{ty}::{name}");
                     if let Some(paths) = by_last_two.get(&key) {
                         if paths.len() == 1 {
@@ -784,6 +833,22 @@ fn analyze_fn(
             })
             .flatten()
             .collect(),
+        local_types: item_fn
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|arg| match arg {
+                FnArg::Typed(pat) => {
+                    let ident = match pat.pat.as_ref() {
+                        Pat::Ident(pat_ident) => pat_ident.ident.to_string(),
+                        _ => return None,
+                    };
+                    let ty = type_last_segment(&pat.ty)?;
+                    Some((ident, ty))
+                }
+                FnArg::Receiver(_) => None,
+            })
+            .collect(),
         pending: Vec::new(),
     };
     // Visit the signature types (where `dyn Trait` usually appears) and
@@ -825,6 +890,9 @@ struct FnVisitor {
     calls: Vec<RawCall>,
     has_dyn: bool,
     locals: HashSet<String>,
+    /// Local binding -> last segment of its type, when the type is
+    /// known from a parameter or `let` ascription.
+    local_types: HashMap<String, String>,
     pending: Vec<FnInfo>,
 }
 
@@ -861,6 +929,7 @@ impl<'ast> Visit<'ast> for FnVisitor {
                 self.calls.push(RawCall::Method {
                     name,
                     self_receiver: false,
+                    receiver_type: None,
                 });
             }
             _ => {
@@ -880,9 +949,17 @@ impl<'ast> Visit<'ast> for FnVisitor {
                     && p.path.segments.len() == 1
                     && p.path.segments[0].ident == "self"
         );
+        let receiver_type = match node.receiver.as_ref() {
+            Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => self
+                .local_types
+                .get(&p.path.segments[0].ident.to_string())
+                .cloned(),
+            _ => None,
+        };
         self.calls.push(RawCall::Method {
             name: node.method.to_string(),
             self_receiver,
+            receiver_type,
         });
         visit::visit_expr_method_call(self, node);
     }
@@ -895,6 +972,32 @@ impl<'ast> Visit<'ast> for FnVisitor {
     fn visit_local(&mut self, node: &'ast syn::Local) {
         for ident in pat_idents(&node.pat) {
             self.locals.insert(ident);
+        }
+        // A `let` with a type ascription records the binding's type.
+        if let Pat::Type(pat_type) = &node.pat {
+            if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
+                if let Some(ty) = type_last_segment(&pat_type.ty) {
+                    self.local_types.insert(pat_ident.ident.to_string(), ty);
+                }
+            }
+        }
+        // `let v = Type::assoc(...)` records the binding as that type.
+        // Only an uppercase first segment is treated as a type name;
+        // a lowercase one is a module path, not a type.
+        if let Some(init) = &node.init {
+            if let Expr::Call(call) = init.expr.as_ref() {
+                if let Expr::Path(path) = call.func.as_ref() {
+                    if path.path.segments.len() >= 2 {
+                        let first = path.path.segments[0].ident.to_string();
+                        if first.starts_with(|c: char| c.is_ascii_uppercase()) {
+                            let idents = pat_idents(&node.pat);
+                            if idents.len() == 1 {
+                                self.local_types.insert(idents[0].clone(), first);
+                            }
+                        }
+                    }
+                }
+            }
         }
         visit::visit_local(self, node);
     }
@@ -965,6 +1068,16 @@ fn pat_idents(pat: &Pat) -> Vec<String> {
         _ => {}
     }
     idents
+}
+
+/// Last segment of a path type, through references: `&SmallVec` gives
+/// `SmallVec`, `SmallVec<[u8; 4]>` gives `SmallVec`.
+fn type_last_segment(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(type_path) => type_path.path.segments.last().map(|s| s.ident.to_string()),
+        Type::Reference(type_ref) => type_last_segment(&type_ref.elem),
+        _ => None,
+    }
 }
 
 /// The last segment of a `Type::Path`, e.g. `Foo` for `Foo` or `a::Foo`.
@@ -1211,10 +1324,64 @@ mod tests {
     }
 
     #[test]
-    fn missing_target_is_unknown() {
-        let graph = lib("pub fn a() {}");
+    fn method_call_on_typed_local_resolves_to_dep() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use smallvec::SmallVec; pub fn entry() { let v: SmallVec<[u8; 4]> = SmallVec::new(); v.insert_many(0, [1, 2, 3]); }",
+            true,
+            &["smallvec"],
+        );
+        assert_eq!(
+            reachable(&graph, "smallvec::SmallVec::insert_many"),
+            ["testcrate::entry", "smallvec::SmallVec::insert_many"]
+        );
+    }
+
+    #[test]
+    fn method_call_on_typed_param_resolves_to_dep() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use smallvec::SmallVec; pub fn entry(v: &mut SmallVec<[u8; 4]>) { v.insert_many(0, [1]); }",
+            true,
+            &["smallvec"],
+        );
+        assert_eq!(
+            reachable(&graph, "smallvec::SmallVec::insert_many"),
+            ["testcrate::entry", "smallvec::SmallVec::insert_many"]
+        );
+    }
+
+    #[test]
+    fn method_call_on_untyped_local_stays_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "pub fn entry(v: Unrelated) { v.insert_many(0, [1]); }",
+            true,
+            &["smallvec"],
+        );
+        // The receiver's type is not imported, so the call cannot be
+        // tied to smallvec, but it could still be that method.
         assert!(matches!(
-            graph.query("testcrate::nope"),
+            graph.query("smallvec::SmallVec::insert_many"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_target_is_unreachable_when_nothing_hides_it() {
+        let graph = lib("pub fn a() {}");
+        // `nope` is not in the graph and no call in `a` could be a call
+        // to it, so it cannot be reached.
+        assert_eq!(graph.query("testcrate::nope"), Reachability::Unreachable);
+    }
+
+    #[test]
+    fn missing_target_is_unknown_when_hidden() {
+        let graph = lib("pub fn entry() { other::foo(); }");
+        // `other::foo` cannot be resolved and its final segment matches
+        // the missing target, so the target may be reached through it.
+        assert!(matches!(
+            graph.query("testcrate::missing::foo"),
             Reachability::Unknown { .. }
         ));
     }

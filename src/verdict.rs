@@ -63,15 +63,16 @@ pub fn assess(
 }
 
 fn crate_level_verdict(advisory: &Advisory, graph: &CallGraph) -> Option<Verdict> {
-    // A bare crate name is queried as a prefix: reachable when any call
-    // into the crate exists. That only shows the crate is used, not that
-    // a vulnerable function is reached, so it stays unknown. Unreachable
-    // means no call edge into the crate exists at all.
-    match graph.query(&advisory.crate_name) {
-        Reachability::Unreachable => Some(Verdict::Unreachable),
-        Reachability::Reachable { .. } | Reachability::Unknown { .. } => Some(Verdict::Unknown {
+    // With no function data only crate-level reachability can be
+    // decided: the crate is used, so no specific function can be blamed
+    // and the verdict stays unknown; the crate is never called, so the
+    // advisory cannot apply.
+    if graph.crate_reachable(&advisory.crate_name) {
+        Some(Verdict::Unknown {
             reason: NO_FUNCTION_DATA.to_owned(),
-        }),
+        })
+    } else {
+        Some(Verdict::Unreachable)
     }
 }
 

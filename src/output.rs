@@ -114,8 +114,8 @@ mod tests {
     fn exit_code_gates_only_on_reachable() {
         let reachable = finding(Verdict::Reachable { chain: vec![] });
         let unreachable = finding(Verdict::Unreachable);
-        assert_eq!(exit_code(&[reachable.clone()], true), 1);
-        assert_eq!(exit_code(&[reachable.clone()], false), 0);
+        assert_eq!(exit_code(std::slice::from_ref(&reachable), true), 1);
+        assert_eq!(exit_code(std::slice::from_ref(&reachable), false), 0);
         assert_eq!(exit_code(&[unreachable], true), 0);
         assert_eq!(exit_code(&[], true), 0);
     }

@@ -28,8 +28,5 @@ fn fixture_graph_queries() {
         graph.query("graph_crate::Dog::speak"),
         Reachability::Unknown { .. }
     ));
-    assert!(matches!(
-        graph.query("graph_crate::nope"),
-        Reachability::Unknown { .. }
-    ));
+    assert_eq!(graph.query("graph_crate::nope"), Reachability::Unreachable);
 }
