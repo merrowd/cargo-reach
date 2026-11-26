@@ -233,6 +233,12 @@ enum RawCall {
     },
     /// A call through a variable, field, or other non-path expression.
     Other { text: String },
+    /// A call-like identifier found inside a macro invocation's token
+    /// stream, e.g. `bar` in `foo! { bar(); }`. The macro may or may
+    /// not emit a call to it, so it never resolves to a target; it is
+    /// recorded as an unresolved candidate instead, which makes a
+    /// query for a matching target `Unknown` rather than `Unreachable`.
+    Macro { text: String, candidate: String },
 }
 
 /// Everything recorded about one function definition.
@@ -605,6 +611,10 @@ fn resolve_call(
     reexports: &HashMap<String, String>,
 ) -> Resolved {
     match call {
+        RawCall::Macro { text, candidate } => Resolved::Unresolved(Unresolved {
+            text: text.clone(),
+            candidate: Some(candidate.clone()),
+        }),
         RawCall::Other { text } => Resolved::Unresolved(Unresolved {
             text: text.clone(),
             candidate: None,
@@ -1078,6 +1088,16 @@ impl<'ast> Visit<'ast> for FnVisitor {
         visit::visit_expr_method_call(self, node);
     }
 
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        record_macro_calls(&mut self.calls, &node.mac);
+        visit::visit_expr_macro(self, node);
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        record_macro_calls(&mut self.calls, &node.mac);
+        visit::visit_stmt_macro(self, node);
+    }
+
     fn visit_type_trait_object(&mut self, node: &'ast syn::TypeTraitObject) {
         self.has_dyn = true;
         visit::visit_type_trait_object(self, node);
@@ -1146,6 +1166,167 @@ impl<'ast> Visit<'ast> for FnVisitor {
         self.pending.push(info);
     }
 }
+
+/// Record the call-like identifiers inside one macro invocation as
+/// unresolved candidates, so a target named in a macro body is
+/// `Unknown` instead of a false `Unreachable`.
+///
+/// Limits, stated plainly because this is a heuristic, not expansion:
+/// only the invocation's own token stream is read, never the macro's
+/// expansion, so a call the macro generates without naming it in its
+/// input (a proc macro emitting a fresh identifier, `concat_idents!`,
+/// `paste!`, or a `macro_rules!` arm invoked with no arguments naming
+/// the callee) is still missed and can still yield a false
+/// `Unreachable`. Macro definitions (`macro_rules!` bodies) are not
+/// scanned at all, so an invocation only taints its own enclosing
+/// function. Bare identifiers passed as values (`m!(bar)`) are not
+/// candidates, only call-shaped `name(...)`, `a::b(...)`, and
+/// `x.method(...)`. A method call records just the method name, so it
+/// taints any target with that final segment, the same scoping as any
+/// other unresolved method call.
+fn record_macro_calls(calls: &mut Vec<RawCall>, mac: &syn::Macro) {
+    let name = mac
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default();
+    for candidate in macro_call_candidates(&mac.tokens) {
+        calls.push(RawCall::Macro {
+            text: format!("{name}! may call {candidate}"),
+            candidate,
+        });
+    }
+}
+
+/// Call-like identifiers in a macro invocation's token stream:
+/// `name(...)`, `a::b::c(...)`, and `.method(...)`, including calls
+/// nested inside macro arguments and inside nested macro invocations.
+/// Generic arguments (`foo::<T>()`) are skipped over. Keywords that
+/// can sit before a parenthesized group without being a call, such as
+/// `if (cond)`, are not candidates.
+fn macro_call_candidates(tokens: &proc_macro2::TokenStream) -> Vec<String> {
+    let mut flat = Vec::new();
+    flatten_tokens(tokens, &mut flat);
+    let mut candidates: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < flat.len() {
+        match &flat[i] {
+            Flat::Ident(name) => {
+                if !NON_CALL_KEYWORDS.contains(&name.as_str()) {
+                    let mut parts = vec![name.clone()];
+                    let mut j = i + 1;
+                    while j + 2 < flat.len() {
+                        let is_colon_colon =
+                            matches!(&flat[j], Flat::Punct(':', proc_macro2::Spacing::Joint))
+                                && matches!(
+                                    &flat[j + 1],
+                                    Flat::Punct(':', proc_macro2::Spacing::Alone)
+                                );
+                        if !is_colon_colon {
+                            break;
+                        }
+                        match &flat[j + 2] {
+                            Flat::Ident(next) => {
+                                parts.push(next.clone());
+                                j += 3;
+                            }
+                            _ => break,
+                        }
+                    }
+                    j = skip_angle_args(&flat, j);
+                    if j < flat.len() && matches!(flat[j], Flat::Paren) {
+                        let candidate = parts.join("::");
+                        if !candidates.contains(&candidate) {
+                            candidates.push(candidate);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            Flat::Punct('.', _) => {
+                if let Some(Flat::Ident(name)) = flat.get(i + 1) {
+                    if !NON_CALL_KEYWORDS.contains(&name.as_str()) {
+                        let mut j = i + 2;
+                        j = skip_angle_args(&flat, j);
+                        if j < flat.len() && matches!(flat[j], Flat::Paren) {
+                            let candidate = name.clone();
+                            if !candidates.contains(&candidate) {
+                                candidates.push(candidate);
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    candidates
+}
+
+/// If `flat[j]` opens generic arguments (`<...>`), the index just past
+/// the matching `>`. Otherwise `j` unchanged. A `<` that turns out to
+/// be a comparison leaves no matching `>`, so the index runs past the
+/// end and no candidate is recorded for the preceding identifier.
+fn skip_angle_args(flat: &[Flat], mut j: usize) -> usize {
+    if j >= flat.len() || !matches!(flat[j], Flat::Punct('<', _)) {
+        return j;
+    }
+    let mut depth = 0;
+    while j < flat.len() {
+        match &flat[j] {
+            Flat::Punct('<', _) => depth += 1,
+            Flat::Punct('>', _) => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    flat.len()
+}
+
+/// One token of a macro invocation, flattened for call scanning. A
+/// parenthesized group becomes a [`Flat::Paren`] marker followed by its
+/// contents, so `foo(bar())` reads as `foo ( bar (`. Brace and bracket
+/// groups contribute only their contents, so a struct literal
+/// `Foo { x: 1 }` does not look like a call to `Foo`.
+enum Flat {
+    Ident(String),
+    Punct(char, proc_macro2::Spacing),
+    Paren,
+}
+
+fn flatten_tokens(tokens: &proc_macro2::TokenStream, out: &mut Vec<Flat>) {
+    for tree in tokens.clone() {
+        match tree {
+            proc_macro2::TokenTree::Group(group) => {
+                if group.delimiter() == proc_macro2::Delimiter::Parenthesis {
+                    out.push(Flat::Paren);
+                }
+                flatten_tokens(&group.stream(), out);
+            }
+            proc_macro2::TokenTree::Ident(ident) => out.push(Flat::Ident(ident.to_string())),
+            proc_macro2::TokenTree::Punct(punct) => {
+                out.push(Flat::Punct(punct.as_char(), punct.spacing()))
+            }
+            proc_macro2::TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+/// Keywords that can sit directly before a parenthesized group without
+/// being a call, e.g. `if (cond)` or `return (x)`. They cannot name a
+/// function outside raw identifiers, so they are not candidates.
+const NON_CALL_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "const", "crate", "dyn", "else", "false", "fn", "for", "if", "impl",
+    "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "static",
+    "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+];
 
 /// All binding idents in a pattern.
 fn pat_idents(pat: &Pat) -> Vec<String> {
@@ -1471,6 +1652,73 @@ mod tests {
             graph.query("testcrate::inner::foo"),
             Reachability::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn macro_body_call_is_unknown_not_unreachable() {
+        let graph = lib("pub fn entry() { foo! { bar(); } } fn bar() {}");
+        assert!(matches!(
+            graph.query("testcrate::bar"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn macro_call_with_semicolon_is_unknown() {
+        let graph = lib("pub fn entry() { foo! { bar(); }; } fn bar() {}");
+        assert!(matches!(
+            graph.query("testcrate::bar"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn nested_macro_call_is_unknown() {
+        let graph = lib("pub fn entry() { outer! { inner! { bar(); } } } fn bar() {}");
+        assert!(matches!(
+            graph.query("testcrate::bar"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn macro_method_call_is_unknown() {
+        let graph = lib("pub fn entry(v: Unrelated) { m! { v.do_thing(); } } fn do_thing() {}");
+        assert!(matches!(
+            graph.query("testcrate::do_thing"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn macro_without_the_target_does_not_taint() {
+        let graph =
+            lib("pub fn entry() { vec![1, 2]; println!(\"hi\"); foo! { other(); } } fn dead() {}");
+        assert_eq!(graph.query("testcrate::dead"), Reachability::Unreachable);
+    }
+
+    #[test]
+    fn macro_in_dead_function_does_not_taint() {
+        let graph = lib("pub fn entry() {} fn unused() { m! { bar(); } } fn bar() {}");
+        assert_eq!(graph.query("testcrate::bar"), Reachability::Unreachable);
+    }
+
+    #[test]
+    fn macro_call_in_argument_is_unknown() {
+        let graph = lib("pub fn entry() { println!(\"{}\", bar()); } fn bar() {}");
+        assert!(matches!(
+            graph.query("testcrate::bar"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn resolved_call_next_to_macro_still_resolves() {
+        let graph = lib("pub fn entry() { helper(); m! { x(); } } fn helper() {}");
+        assert_eq!(
+            reachable(&graph, "testcrate::helper"),
+            ["testcrate::entry", "testcrate::helper"]
+        );
     }
 
     #[test]
