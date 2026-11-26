@@ -10,6 +10,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 pub mod advisory;
+pub mod diff;
 pub mod graph;
 pub mod output;
 pub mod verdict;
@@ -32,6 +33,9 @@ pub struct Advisory {
     pub affected_functions: Vec<AffectedFunction>,
     /// Other ids for the same issue, e.g. CVE and GHSA ids.
     pub aliases: Vec<String>,
+    /// Links from the advisory: its own URL first, then its references.
+    /// A fix-commit URL here is what the diff fallback fetches.
+    pub references: Vec<String>,
 }
 
 /// One function an advisory marks as vulnerable.

@@ -66,6 +66,7 @@ mod tests {
                     versions: Vec::new(),
                 }],
                 aliases: Vec::new(),
+                references: Vec::new(),
             },
             version: Version::parse("1.6.0").unwrap(),
             verdict,
