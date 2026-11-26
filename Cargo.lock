@@ -83,6 +83,7 @@ dependencies = [
  "anyhow",
  "cargo_metadata",
  "clap",
+ "proc-macro2",
  "semver",
  "serde",
  "serde_json",
