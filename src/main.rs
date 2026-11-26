@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use anyhow::{anyhow, Context, Result};
 use cargo_reach::advisory::load_advisory_db;
+use cargo_reach::diff::DiffDeriver;
 use cargo_reach::graph::CallGraph;
 use cargo_reach::output::{exit_code, print_findings};
 use cargo_reach::verdict::assess;
@@ -36,6 +37,11 @@ enum Command {
         /// Fail when any reachable vulnerability is found.
         #[arg(long)]
         deny_reachable: bool,
+        /// Fetch fix-commit patches from GitHub for advisories with no
+        /// affected-function data. Off by default: audits stay offline
+        /// unless the user opts in.
+        #[arg(long)]
+        fetch_fix_diffs: bool,
     },
 }
 
@@ -54,7 +60,14 @@ fn main() -> ExitCode {
             advisory_db,
             json,
             deny_reachable,
-        } => match run_audit(manifest_path, advisory_db, json, deny_reachable) {
+            fetch_fix_diffs,
+        } => match run_audit(
+            manifest_path,
+            advisory_db,
+            json,
+            deny_reachable,
+            fetch_fix_diffs,
+        ) {
             Ok(code) => ExitCode::from(code as u8),
             Err(err) => {
                 eprintln!("cargo-reach: {err:#}");
@@ -69,6 +82,7 @@ fn run_audit(
     advisory_db: Option<PathBuf>,
     json: bool,
     deny_reachable: bool,
+    fetch_fix_diffs: bool,
 ) -> Result<i32> {
     let manifest_path = manifest_path.unwrap_or_else(|| PathBuf::from("Cargo.toml"));
     let db_path = resolve_advisory_db(advisory_db)?;
@@ -91,7 +105,8 @@ fn run_audit(
         .collect();
 
     let graph = CallGraph::build(&manifest_path)?;
-    let findings = assess(&advisories, &resolved, &graph);
+    let diffs = DiffDeriver::from_metadata(&metadata, fetch_fix_diffs);
+    let findings = assess(&advisories, &resolved, &graph, &diffs);
     print_findings(&findings, json);
     Ok(exit_code(&findings, deny_reachable))
 }

@@ -53,6 +53,16 @@ pub fn parse_rustsec_advisory(text: &str) -> Result<Advisory> {
         .transpose()?
         .unwrap_or_default();
 
+    // The advisory URL first, then its references. Either can be the
+    // fix commit the diff fallback wants.
+    let mut references = Vec::new();
+    if let Some(url) = advisory.get("url").and_then(|v| v.as_str()) {
+        references.push(url.to_owned());
+    }
+    references.extend(opt_string_list(advisory, "references"));
+    references.sort();
+    references.dedup();
+
     // Title lives in the Markdown body in real RustSec files; fall back to
     // a `title` key in the [advisory] table, then to empty.
     let title = markdown_title(text)
@@ -72,6 +82,7 @@ pub fn parse_rustsec_advisory(text: &str) -> Result<Advisory> {
         unaffected,
         affected_functions,
         aliases,
+        references,
     })
 }
 
@@ -113,6 +124,12 @@ pub fn parse_osv_advisory(json: &str) -> Result<Advisory> {
         unaffected: Vec::new(),
         affected_functions: Vec::new(),
         aliases: osv.aliases,
+        references: osv
+            .references
+            .iter()
+            .filter_map(|r| r.url.clone())
+            .filter(|url| !url.is_empty())
+            .collect(),
     })
 }
 
@@ -264,6 +281,14 @@ struct OsvAdvisory {
     aliases: Vec<String>,
     #[serde(default)]
     affected: Vec<OsvAffected>,
+    #[serde(default)]
+    references: Vec<OsvReference>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsvReference {
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

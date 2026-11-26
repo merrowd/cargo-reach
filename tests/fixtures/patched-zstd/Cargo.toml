@@ -1,0 +1,11 @@
+[package]
+name = "patched-zstd"
+version = "0.1.0"
+edition = "2021"
+
+# Not audited. Fetching this manifest puts the patched zstd source
+# in the registry cache, which the fix-diff fallback reads.
+[workspace]
+
+[dependencies]
+zstd = "=0.4.10"
