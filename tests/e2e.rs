@@ -37,6 +37,18 @@ fn audit(fixture_name: &str, extra_args: &[&str]) -> (bool, Value) {
     (output.status.success(), parsed)
 }
 
+/// Fetch the patched zstd source into the registry cache, so the
+/// fix-diff fallback can diff the vulnerable tree against it.
+fn ensure_patched_zstd() {
+    let manifest = fixture("patched-zstd").join("Cargo.toml");
+    let fetch = Command::new("cargo")
+        .args(["fetch", "--manifest-path"])
+        .arg(&manifest)
+        .status()
+        .expect("cargo fetch runs");
+    assert!(fetch.success(), "cargo fetch failed for patched-zstd");
+}
+
 fn finding<'a>(output: &'a Value, id: &str) -> &'a Value {
     output
         .as_array()
@@ -83,16 +95,45 @@ fn e2e_unreachable_when_function_not_called() {
 
 #[test]
 #[ignore]
-fn e2e_unknown_without_affected_functions() {
+fn e2e_unreachable_without_affected_functions() {
     // RUSTSEC-2026-0393 (zstd) names no functions. The fixture calls into
-    // zstd, so the crate is used but no specific function can be blamed.
+    // zstd, but the fix diff shows the changed functions and none of them
+    // is called, so the verdict is a function-level Unreachable instead
+    // of the old crate-level Unknown.
+    ensure_patched_zstd();
     let (ok, output) = audit("e2e-nofunc", &[]);
     assert!(ok, "audit exits 0: {output}");
     let found = finding(&output, "RUSTSEC-2026-0393");
     assert_eq!(found["version"], "0.4.9");
-    assert_eq!(
-        found["verdict"],
-        serde_json::json!({"Unknown": {"reason": "advisory has no affected function data"}})
+    assert_eq!(found["verdict"], "Unreachable");
+}
+
+#[test]
+#[ignore]
+fn e2e_reachable_via_fix_diff() {
+    // Same advisory, but the fixture calls zstd::dict::from_continuous,
+    // the function the fix diff changes. The verdict improves from
+    // Unknown to a function-level Reachable with a witness chain.
+    ensure_patched_zstd();
+    let (ok, output) = audit("e2e-diff", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2026-0393");
+    assert_eq!(found["version"], "0.4.9");
+    let chain = found["verdict"]["Reachable"]["chain"]
+        .as_array()
+        .expect("reachable verdict carries a chain");
+    assert!(
+        chain
+            .iter()
+            .any(|step| step == "zstd::dict::from_continuous"),
+        "witness chain names the vulnerable function: {chain:?}"
+    );
+    assert_eq!(chain.last().unwrap(), "zstd::dict::from_continuous");
+
+    let (denied, _) = audit("e2e-diff", &["--deny-reachable"]);
+    assert!(
+        !denied,
+        "--deny-reachable exits non-zero on a reachable finding"
     );
 }
 
