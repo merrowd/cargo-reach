@@ -220,6 +220,7 @@ mod tests {
             advisory: advisory(),
             version: Version::parse("1.6.0").unwrap(),
             verdict,
+            upgrade_to: Some(Version::parse("1.6.1").unwrap()),
         }
     }
 

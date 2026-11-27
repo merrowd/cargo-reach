@@ -68,4 +68,8 @@ pub struct Finding {
     pub advisory: Advisory,
     pub version: Version,
     pub verdict: Verdict,
+    /// The smallest version that fixes the advisory, from the
+    /// advisory's `patched` requirements. None when no fixed version
+    /// is named.
+    pub upgrade_to: Option<Version>,
 }

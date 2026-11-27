@@ -9,7 +9,7 @@
 //! falls back to crate-level reachability, which can only prove
 //! unreachability, never reachability of a specific function.
 
-use semver::Version;
+use semver::{Comparator, Version};
 
 use crate::diff::DiffDeriver;
 use crate::graph::{CallGraph, Reachability};
@@ -69,6 +69,7 @@ pub fn assess(
                 advisory: advisory.clone(),
                 version: version.clone(),
                 verdict,
+                upgrade_to: minimal_fixed_version(&advisory.patched, version),
             }),
             // No named function is vulnerable at this version.
             None => continue,
@@ -76,6 +77,86 @@ pub fn assess(
     }
 
     findings
+}
+
+/// The smallest version that fixes the advisory for `current`: the
+/// minimum over the `patched` requirements of the smallest version
+/// satisfying each requirement and newer than `current`. None when no
+/// patched requirement names a fixed version.
+fn minimal_fixed_version(patched: &[semver::VersionReq], current: &Version) -> Option<Version> {
+    patched
+        .iter()
+        .filter_map(|req| minimal_satisfying(req, current))
+        .min()
+}
+
+/// The smallest version satisfying `req` that is newer than `current`.
+/// The lower bound of each comparator is the smallest version it
+/// allows; the smallest version satisfying all of them is the largest
+/// of those bounds. When that bound is not newer than `current`, the
+/// smallest newer version is `current` with its patch bumped, which is
+/// also the answer when the requirement names no lower bound at all.
+fn minimal_satisfying(req: &semver::VersionReq, current: &Version) -> Option<Version> {
+    let mut candidate: Option<Version> = None;
+    for comparator in &req.comparators {
+        if let Some(lower) = comparator_lower_bound(comparator) {
+            candidate = Some(match candidate {
+                None => lower,
+                Some(prev) => prev.max(lower),
+            });
+        }
+    }
+    let mut candidate = candidate.unwrap_or_else(|| bump_patch(current));
+    if candidate <= *current {
+        candidate = bump_patch(current);
+    }
+    if !req.matches(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// `version` with its patch bumped and any pre-release dropped: the
+/// smallest release strictly newer than `version`.
+fn bump_patch(version: &Version) -> Version {
+    let mut next = version.clone();
+    next.pre = semver::Prerelease::EMPTY;
+    next.patch += 1;
+    next
+}
+
+/// The smallest version one comparator allows. Comparators with only
+/// an upper bound (`<`, `<=`) name no minimum.
+fn comparator_lower_bound(comparator: &Comparator) -> Option<Version> {
+    use semver::Op;
+    let base = Version {
+        major: comparator.major,
+        minor: comparator.minor.unwrap_or(0),
+        patch: comparator.patch.unwrap_or(0),
+        pre: comparator.pre.clone(),
+        build: Default::default(),
+    };
+    match comparator.op {
+        Op::Exact | Op::Caret | Op::Tilde | Op::GreaterEq | Op::Wildcard => Some(base),
+        Op::Greater => {
+            // Smallest version strictly above the bound: bump the
+            // least significant component the bound names.
+            let mut bumped = base;
+            bumped.pre = semver::Prerelease::EMPTY;
+            if comparator.patch.is_some() {
+                bumped.patch += 1;
+            } else if comparator.minor.is_some() {
+                bumped.minor += 1;
+            } else {
+                bumped.major += 1;
+            }
+            Some(bumped)
+        }
+        Op::Less | Op::LessEq => None,
+        // Op is non-exhaustive: an op added later names no minimum
+        // until it is handled above.
+        _ => None,
+    }
 }
 
 fn crate_level_verdict(advisory: &Advisory, graph: &CallGraph) -> Option<Verdict> {
@@ -142,6 +223,57 @@ mod tests {
     use super::*;
     use crate::AffectedFunction;
     use semver::VersionReq;
+
+    fn minimal(reqs: &[&str], current: &str) -> Option<Version> {
+        minimal_fixed_version(
+            &reqs
+                .iter()
+                .map(|s| VersionReq::parse(s).unwrap())
+                .collect::<Vec<_>>(),
+            &Version::parse(current).unwrap(),
+        )
+    }
+
+    #[test]
+    fn minimal_fixed_version_shapes() {
+        assert_eq!(
+            minimal(&[">= 1.6.1"], "1.6.0"),
+            Some(Version::parse("1.6.1").unwrap())
+        );
+        assert_eq!(
+            minimal(&["^1.6.1"], "1.6.0"),
+            Some(Version::parse("1.6.1").unwrap())
+        );
+        assert_eq!(
+            minimal(&["> 1.6.0"], "1.6.0"),
+            Some(Version::parse("1.6.1").unwrap())
+        );
+        // Two fixed lines: the smallest fix newer than the installed
+        // version wins.
+        assert_eq!(
+            minimal(&[">= 0.6.14", ">= 1.6.1"], "1.6.0"),
+            Some(Version::parse("1.6.1").unwrap())
+        );
+        assert_eq!(
+            minimal(&[">= 0.6.14", ">= 1.6.1"], "0.6.13"),
+            Some(Version::parse("0.6.14").unwrap())
+        );
+        // A range whose lower bound is already installed: the next
+        // patch is the smallest newer version in the range.
+        assert_eq!(
+            minimal(&[">= 1.0, < 1.5"], "1.2.0"),
+            Some(Version::parse("1.2.1").unwrap())
+        );
+        // No lower bound at all: the next patch, when it is in range.
+        assert_eq!(
+            minimal(&["< 1.5"], "1.2.0"),
+            Some(Version::parse("1.2.1").unwrap())
+        );
+        // Nothing satisfies the requirement above the installed
+        // version.
+        assert_eq!(minimal(&[">= 2.0, < 1.5"], "1.0.0"), None);
+        assert_eq!(minimal(&[], "1.0.0"), None);
+    }
 
     fn advisory(
         crate_name: &str,

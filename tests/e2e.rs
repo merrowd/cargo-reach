@@ -100,8 +100,11 @@ fn e2e_sarif_output() {
 fn e2e_reachable_smallvec() {
     let (ok, output) = audit("e2e-vuln", &[]);
     assert!(ok, "audit without --deny-reachable exits 0: {output}");
+    // The verdict carries the witness chain and the upgrade guidance
+    // the JSON output shows for the same finding.
     let found = finding(&output, "RUSTSEC-2021-0003");
     assert_eq!(found["version"], "1.6.0");
+    assert_eq!(found["upgrade_to"], "1.6.1");
     let chain = found["verdict"]["Reachable"]["chain"]
         .as_array()
         .expect("reachable verdict carries a chain");

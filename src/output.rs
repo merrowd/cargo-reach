@@ -19,13 +19,20 @@ pub(crate) fn format_finding(finding: &Finding) -> String {
         "{} {} {}",
         finding.advisory.id, finding.advisory.crate_name, finding.version
     );
-    match &finding.verdict {
+    let line = match &finding.verdict {
         Verdict::Reachable { chain } if !chain.is_empty() => {
             format!("{} reachable via {}", head, chain.join(" -> "))
         }
         Verdict::Reachable { .. } => format!("{head} reachable"),
         Verdict::Unreachable => format!("{head} unreachable"),
         Verdict::Unknown { reason } => format!("{head} unknown: {reason}"),
+    };
+    match &finding.upgrade_to {
+        Some(fixed) => format!(
+            "{line} (upgrade {} to {fixed})",
+            finding.advisory.crate_name
+        ),
+        None => line,
     }
 }
 
@@ -51,7 +58,7 @@ pub fn exit_code(findings: &[Finding], deny_reachable: bool) -> i32 {
 mod tests {
     use super::*;
     use crate::{Advisory, AffectedFunction};
-    use semver::Version;
+    use semver::{Version, VersionReq};
 
     fn finding(verdict: Verdict) -> Finding {
         Finding {
@@ -59,7 +66,7 @@ mod tests {
                 id: "RUSTSEC-2021-0003".to_owned(),
                 crate_name: "smallvec".to_owned(),
                 title: "Buffer overflow in SmallVec::insert_many".to_owned(),
-                patched: Vec::new(),
+                patched: vec![VersionReq::parse(">= 1.6.1").unwrap()],
                 unaffected: Vec::new(),
                 affected_functions: vec![AffectedFunction {
                     path: "smallvec::SmallVec::insert_many".to_owned(),
@@ -70,6 +77,7 @@ mod tests {
             },
             version: Version::parse("1.6.0").unwrap(),
             verdict,
+            upgrade_to: Some(Version::parse("1.6.1").unwrap()),
         }
     }
 
@@ -83,7 +91,7 @@ mod tests {
         }));
         assert_eq!(
             line,
-            "RUSTSEC-2021-0003 smallvec 1.6.0 reachable via e2e_vuln::main -> smallvec::SmallVec::insert_many"
+            "RUSTSEC-2021-0003 smallvec 1.6.0 reachable via e2e_vuln::main -> smallvec::SmallVec::insert_many (upgrade smallvec to 1.6.1)"
         );
     }
 
@@ -91,13 +99,23 @@ mod tests {
     fn human_unreachable_and_unknown_lines() {
         assert_eq!(
             format_finding(&finding(Verdict::Unreachable)),
-            "RUSTSEC-2021-0003 smallvec 1.6.0 unreachable"
+            "RUSTSEC-2021-0003 smallvec 1.6.0 unreachable (upgrade smallvec to 1.6.1)"
         );
         assert_eq!(
             format_finding(&finding(Verdict::Unknown {
                 reason: "advisory has no affected function data".to_owned()
             })),
-            "RUSTSEC-2021-0003 smallvec 1.6.0 unknown: advisory has no affected function data"
+            "RUSTSEC-2021-0003 smallvec 1.6.0 unknown: advisory has no affected function data (upgrade smallvec to 1.6.1)"
+        );
+    }
+
+    #[test]
+    fn human_line_without_upgrade_guidance() {
+        let mut no_guidance = finding(Verdict::Unreachable);
+        no_guidance.upgrade_to = None;
+        assert_eq!(
+            format_finding(&no_guidance),
+            "RUSTSEC-2021-0003 smallvec 1.6.0 unreachable"
         );
     }
 
