@@ -1,0 +1,25 @@
+name: cargo-reach
+description: Check whether a vulnerable Rust dependency is reachable from your code
+inputs:
+  version:
+    description: cargo-reach version to install (empty means the latest release)
+    required: false
+    default: ""
+  args:
+    description: arguments passed to `cargo reach audit`
+    required: false
+    default: --deny-reachable
+runs:
+  using: composite
+  steps:
+    - name: Install cargo-reach
+      run: |
+        if [ -n "${{ inputs.version }}" ]; then
+          cargo install cargo-reach --version "${{ inputs.version }}"
+        else
+          cargo install cargo-reach
+        fi
+      shell: bash
+    - name: Audit reachable vulnerabilities
+      run: cargo reach audit ${{ inputs.args }}
+      shell: bash
