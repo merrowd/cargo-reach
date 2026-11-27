@@ -28,17 +28,18 @@ cargo reach audit
 ```
 
 A reachable vulnerability prints the witness chain, the call path from your
-code to the vulnerable function:
+code to the vulnerable function, and the smallest fixed version from the
+advisory, when one is known:
 
 ```
-RUSTSEC-2021-0003 smallvec 1.6.0 reachable via e2e_vuln::main -> smallvec::SmallVec::insert_many
+RUSTSEC-2021-0003 smallvec 1.6.0 reachable via e2e_vuln::main -> smallvec::SmallVec::insert_many (upgrade smallvec to 1.6.1)
 ```
 
 When the vulnerable function cannot be reached, it says so instead of failing
 the build:
 
 ```
-RUSTSEC-2021-0003 smallvec 1.6.0 unreachable
+RUSTSEC-2021-0003 smallvec 1.6.0 unreachable (upgrade smallvec to 1.6.1)
 ```
 
 ## Verdicts
@@ -59,9 +60,14 @@ cargo reach audit --manifest-path <path>   audit a different workspace
 cargo reach audit --advisory-db <path>     use a different advisory-db clone
 cargo reach audit --no-fetch               skip fetching the advisory database
 cargo reach audit --json                   machine-readable output
+cargo reach audit --sarif                  SARIF 2.1.0 output, for code scanning
 cargo reach audit --deny-reachable         exit non-zero if anything is reachable
 cargo reach audit --fetch-fix-diffs        fetch fix-commit patches from GitHub
 ```
+
+`--sarif` writes the findings as a SARIF document to stdout, with the witness
+chain in each result message and the call site as its location. Redirect it to
+a file to upload it to code scanning: `cargo reach audit --sarif > reach.sarif`.
 
 `--deny-reachable` is meant for CI: it fails the build only when a vulnerable
 function is actually reachable, so an unreachable advisory does not block a
@@ -71,6 +77,22 @@ merge.
 It covers advisories that carry no affected-function data: it fetches the
 fix-commit patch from GitHub and reads the changed functions from the diff.
 Only GitHub commit URLs are fetched.
+
+## Continuous integration
+
+Drop it into a workflow with the install and the audit as two steps:
+
+```yaml
+name: cargo-reach
+on: [push, pull_request]
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-reach
+      - run: cargo reach audit --deny-reachable
+```
 
 ## How it differs from `cargo audit`
 
