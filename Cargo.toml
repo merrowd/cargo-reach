@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Tells you if a vulnerable Rust dependency is actually reachable from your code"
+repository = "https://github.com/merrowd/cargo-reach"
 keywords = ["security", "audit", "vulnerability", "reachability", "cargo"]
 categories = ["command-line-utilities", "development-tools"]
 
