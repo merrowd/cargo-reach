@@ -14,13 +14,10 @@ cargo install cargo-reach
 
 ## Advisory database
 
-Findings come from the [RustSec Advisory Database]. Clone it once:
-
-```
-git clone https://github.com/rustsec/advisory-db ~/.cargo/advisory-db
-```
-
-That path is the default. Pass `--advisory-db <path>` to use a different clone.
+Findings come from the [RustSec Advisory Database]. It is fetched
+automatically, cloned to `~/.cargo/advisory-db` on first use and updated on
+each run, like `cargo audit`. Pass `--advisory-db <path>` to use a different
+clone, or `--no-fetch` to skip the network and use whatever is already there.
 
 ## Usage
 
@@ -60,6 +57,7 @@ Each advisory gets one verdict:
 ```
 cargo reach audit --manifest-path <path>   audit a different workspace
 cargo reach audit --advisory-db <path>     use a different advisory-db clone
+cargo reach audit --no-fetch               skip fetching the advisory database
 cargo reach audit --json                   machine-readable output
 cargo reach audit --deny-reachable         exit non-zero if anything is reachable
 cargo reach audit --fetch-fix-diffs        fetch fix-commit patches from GitHub

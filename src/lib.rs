@@ -10,6 +10,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 pub mod advisory;
+pub mod db;
 pub mod diff;
 pub mod graph;
 pub mod output;

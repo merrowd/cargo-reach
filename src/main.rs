@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use cargo_reach::advisory::load_advisory_db;
+use cargo_reach::db::resolve_db;
 use cargo_reach::diff::DiffDeriver;
 use cargo_reach::graph::CallGraph;
 use cargo_reach::output::{exit_code, print_findings};
@@ -31,6 +32,10 @@ enum Command {
         /// Path to a cloned rustsec/advisory-db.
         #[arg(long)]
         advisory_db: Option<PathBuf>,
+        /// Skip fetching the advisory database. Uses whatever is already
+        /// in ~/.cargo/advisory-db, or the --advisory-db path.
+        #[arg(long)]
+        no_fetch: bool,
         /// Emit machine-readable JSON instead of human-readable output.
         #[arg(long)]
         json: bool,
@@ -58,12 +63,14 @@ fn main() -> ExitCode {
         Command::Audit {
             manifest_path,
             advisory_db,
+            no_fetch,
             json,
             deny_reachable,
             fetch_fix_diffs,
         } => match run_audit(
             manifest_path,
             advisory_db,
+            no_fetch,
             json,
             deny_reachable,
             fetch_fix_diffs,
@@ -80,12 +87,13 @@ fn main() -> ExitCode {
 fn run_audit(
     manifest_path: Option<PathBuf>,
     advisory_db: Option<PathBuf>,
+    no_fetch: bool,
     json: bool,
     deny_reachable: bool,
     fetch_fix_diffs: bool,
 ) -> Result<i32> {
     let manifest_path = manifest_path.unwrap_or_else(|| PathBuf::from("Cargo.toml"));
-    let db_path = resolve_advisory_db(advisory_db)?;
+    let db_path = resolve_db(advisory_db, !no_fetch)?;
     let advisories = load_advisory_db(&db_path).with_context(|| {
         format!(
             "failed to load advisory database from {}",
@@ -109,22 +117,4 @@ fn run_audit(
     let findings = assess(&advisories, &resolved, &graph, &diffs);
     print_findings(&findings, json);
     Ok(exit_code(&findings, deny_reachable))
-}
-
-fn resolve_advisory_db(arg: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = arg {
-        if path.exists() {
-            return Ok(path);
-        }
-        return Err(anyhow!("advisory database not found at {}", path.display()));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let default = PathBuf::from(home).join(".cargo").join("advisory-db");
-        if default.exists() {
-            return Ok(default);
-        }
-    }
-    Err(anyhow!(
-        "no advisory database found; clone https://github.com/rustsec/advisory-db to ~/.cargo/advisory-db or pass --advisory-db <path>"
-    ))
 }
