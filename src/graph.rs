@@ -15,7 +15,7 @@ use anyhow::{anyhow, Context, Result};
 use cargo_metadata::{MetadataCommand, TargetKind};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, FnArg, Item, ItemFn, Pat, Type, UseTree, Visibility};
+use syn::{Attribute, BinOp, Expr, FnArg, Item, ItemFn, Pat, Type, UseTree, Visibility};
 
 /// Whether a function can be reached from the audited crate's entry points.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,6 +448,25 @@ impl Collector {
                 _ => {}
             }
         }
+        // Functions in this module and their declared return types, so a
+        // `let v = make();` binding can be typed from `make`'s signature
+        // even when `make` is defined after its caller.
+        let fn_returns: HashMap<String, String> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(item_fn) => match &item_fn.sig.output {
+                    syn::ReturnType::Type(_, ty) => {
+                        let ret = type_last_segment(ty)?;
+                        if ret == "Self" {
+                            return None;
+                        }
+                        Some((item_fn.sig.ident.to_string(), ret))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         for item in items {
             match item {
                 Item::Use(_) | Item::ForeignMod(_) => {}
@@ -494,6 +513,7 @@ impl Collector {
                         is_lib,
                         test_only || has_cfg_test(&item_fn.attrs),
                         None,
+                        &fn_returns,
                     );
                     self.add_fn(info);
                     for nested_fn in nested {
@@ -519,6 +539,7 @@ impl Collector {
                                 is_lib,
                                 test_only,
                                 None,
+                                &fn_returns,
                             );
                             self.add_fn(info);
                             for nested_fn in nested {
@@ -548,6 +569,7 @@ impl Collector {
                                     is_lib,
                                     test_only,
                                     None,
+                                    &fn_returns,
                                 );
                                 self.add_fn(info);
                                 for nested_fn in nested {
@@ -992,6 +1014,93 @@ fn candidate_matches(candidate: &str, target: &str) -> bool {
 }
 
 /// Analyse one function definition: record its path, visibility, and the
+/// Locals bound exactly once, to a closure literal, and never
+/// reassigned: calling one can only run that closure. A second binding
+/// of the name anywhere in the body (another `let`, a match arm, an
+/// `if let`, a closure parameter), a reassignment, or a parameter of
+/// the same name all disqualify it.
+fn single_closure_locals(block: &syn::Block, params: &HashSet<String>) -> HashSet<String> {
+    let mut scan = ClosureLocalScan {
+        binds: HashMap::new(),
+        closure_binds: HashMap::new(),
+        assigned: HashSet::new(),
+    };
+    visit::visit_block(&mut scan, block);
+    scan.closure_binds
+        .into_iter()
+        .filter(|(ident, count)| {
+            *count == 1
+                && scan.binds.get(ident).copied().unwrap_or(0) == 1
+                && !scan.assigned.contains(ident)
+                && !params.contains(ident)
+        })
+        .map(|(ident, _)| ident)
+        .collect()
+}
+
+struct ClosureLocalScan {
+    /// Ident -> number of times bound by any pattern.
+    binds: HashMap<String, usize>,
+    /// Ident -> number of times bound to a closure literal.
+    closure_binds: HashMap<String, usize>,
+    /// Idents assigned to after binding.
+    assigned: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for ClosureLocalScan {
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if let Some(init) = &node.init {
+            if matches!(init.expr.as_ref(), Expr::Closure(_)) {
+                for ident in pat_idents(&node.pat) {
+                    *self.closure_binds.entry(ident).or_default() += 1;
+                }
+            }
+        }
+        visit::visit_local(self, node);
+    }
+
+    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+        *self.binds.entry(node.ident.to_string()).or_default() += 1;
+        visit::visit_pat_ident(self, node);
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if let Expr::Path(path) = node.left.as_ref() {
+            if path.qself.is_none() && path.path.segments.len() == 1 {
+                self.assigned
+                    .insert(path.path.segments[0].ident.to_string());
+            }
+        }
+        visit::visit_expr_assign(self, node);
+    }
+
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        // Compound assignment (`f += x`) also reassigns the binding.
+        // syn represents it as a binary expression with an assign op.
+        if matches!(
+            node.op,
+            BinOp::AddAssign(_)
+                | BinOp::SubAssign(_)
+                | BinOp::MulAssign(_)
+                | BinOp::DivAssign(_)
+                | BinOp::RemAssign(_)
+                | BinOp::BitXorAssign(_)
+                | BinOp::BitAndAssign(_)
+                | BinOp::BitOrAssign(_)
+                | BinOp::ShlAssign(_)
+                | BinOp::ShrAssign(_)
+        ) {
+            if let Expr::Path(path) = node.left.as_ref() {
+                if path.qself.is_none() && path.path.segments.len() == 1 {
+                    self.assigned
+                        .insert(path.path.segments[0].ident.to_string());
+                }
+            }
+        }
+        visit::visit_expr_binary(self, node);
+    }
+}
+
 /// calls in its body. Nested functions are returned separately.
 /// `parent_path` is set for a function nested inside another function, in
 /// which case its path is the enclosing path plus its name.
@@ -1006,6 +1115,7 @@ fn analyze_fn(
     is_lib: bool,
     test_only: bool,
     parent_path: Option<&str>,
+    fn_returns: &HashMap<String, String>,
 ) -> (FnInfo, Vec<FnInfo>) {
     let name = item_fn.sig.ident.to_string();
     let path = match parent_path {
@@ -1039,6 +1149,20 @@ fn analyze_fn(
         is_lib,
         calls: Vec::new(),
         has_dyn: false,
+        fn_returns: fn_returns.clone(),
+        closure_locals: single_closure_locals(
+            &item_fn.block,
+            &item_fn
+                .sig
+                .inputs
+                .iter()
+                .filter_map(|arg| match arg {
+                    FnArg::Typed(pat) => Some(pat_idents(&pat.pat)),
+                    FnArg::Receiver(_) => None,
+                })
+                .flatten()
+                .collect(),
+        ),
         locals: item_fn
             .sig
             .inputs
@@ -1107,6 +1231,11 @@ struct FnVisitor {
     is_lib: bool,
     calls: Vec<RawCall>,
     has_dyn: bool,
+    /// Functions in this module and their declared return types.
+    fn_returns: HashMap<String, String>,
+    /// Locals bound exactly once to a closure literal and never
+    /// reassigned; calling one can only run that closure.
+    closure_locals: HashSet<String>,
     locals: HashSet<String>,
     /// Local binding -> last segment of its type, when the type is
     /// known from a parameter or `let` ascription.
@@ -1127,11 +1256,19 @@ impl<'ast> Visit<'ast> for FnVisitor {
                     .map(|s| s.ident.to_string())
                     .collect();
                 if segments.len() == 1 && self.locals.contains(&segments[0]) {
-                    self.calls.push(RawCall::Other {
-                        text: segments[0].clone(),
-                        line,
-                        column,
-                    });
+                    // A call through a local bound to a single closure
+                    // literal can only run that closure, and the
+                    // closure body is already collected as calls of
+                    // this function, so the call adds no unknown
+                    // target. Anything else bound to a local (a
+                    // function item, a parameter) stays unresolved.
+                    if !self.closure_locals.contains(&segments[0]) {
+                        self.calls.push(RawCall::Other {
+                            text: segments[0].clone(),
+                            line,
+                            column,
+                        });
+                    }
                 } else {
                     self.calls.push(RawCall::Path {
                         text: segments.join("::"),
@@ -1243,6 +1380,29 @@ impl<'ast> Visit<'ast> for FnVisitor {
                 }
             }
         }
+        // `let v = make()` where `make` is a function in this module:
+        // the binding has the function's declared return type. A local
+        // or an import of the same name shadows the function, so those
+        // names do not count.
+        if let Some(init) = &node.init {
+            if let Expr::Call(call) = init.expr.as_ref() {
+                if let Expr::Path(path) = call.func.as_ref() {
+                    if path.qself.is_none() && path.path.segments.len() == 1 {
+                        let name = path.path.segments[0].ident.to_string();
+                        if let Some(ret) = self.fn_returns.get(&name) {
+                            if !self.locals.contains(&name)
+                                && !self.scope.imports.contains_key(&name)
+                            {
+                                let idents = pat_idents(&node.pat);
+                                if idents.len() == 1 && !self.local_types.contains_key(&idents[0]) {
+                                    self.local_types.insert(idents[0].clone(), ret.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         visit::visit_local(self, node);
     }
 
@@ -1272,6 +1432,7 @@ impl<'ast> Visit<'ast> for FnVisitor {
             self.is_lib,
             false,
             Some(&self.own_path),
+            &self.fn_returns,
         );
         self.pending.append(&mut nested);
         self.pending.push(info);
@@ -1998,5 +2159,53 @@ mod tests {
             graph.query("testcrate::a::x"),
             Reachability::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn closure_local_call_does_not_taint() {
+        let graph =
+            lib("pub fn entry() { let f = |x: i32| bar(x); f(1); } fn bar(_: i32) {} fn dead() {}");
+        assert_eq!(
+            reachable(&graph, "testcrate::bar"),
+            ["testcrate::entry", "testcrate::bar"]
+        );
+        // Calling the closure can only run its body, which is already
+        // collected as calls of `entry`, so `dead` is unreachable.
+        assert_eq!(graph.query("testcrate::dead"), Reachability::Unreachable);
+    }
+
+    #[test]
+    fn reassigned_closure_stays_unknown() {
+        let graph = lib(
+            "pub fn entry() { let mut f = |x: i32| bar(x); f = |x: i32| baz(x); f(1); } fn bar(_: i32) {} fn baz(_: i32) {} fn dead() {}",
+        );
+        assert!(matches!(
+            graph.query("testcrate::dead"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn fn_item_local_stays_unknown() {
+        let graph = lib("pub fn entry() { let f = foo; f(1); } fn foo(_: i32) {} fn dead() {}");
+        assert!(matches!(
+            graph.query("testcrate::dead"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn return_type_local_resolves_to_dep() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use smallvec::SmallVec; fn make() -> SmallVec<[u8; 4]> { SmallVec::new() }
+             pub fn entry() { let v = make(); v.insert_many(0, [1]); }",
+            true,
+            &["smallvec"],
+        );
+        assert_eq!(
+            reachable(&graph, "smallvec::SmallVec::insert_many"),
+            ["testcrate::entry", "smallvec::SmallVec::insert_many"]
+        );
     }
 }
