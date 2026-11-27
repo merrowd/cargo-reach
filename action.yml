@@ -1,5 +1,8 @@
 name: cargo-reach
 description: Check whether a vulnerable Rust dependency is reachable from your code
+branding:
+  icon: shield
+  color: blue
 inputs:
   version:
     description: cargo-reach version to install (empty means the latest release)
