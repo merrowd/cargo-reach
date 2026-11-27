@@ -7,6 +7,7 @@ use cargo_reach::db::resolve_db;
 use cargo_reach::diff::DiffDeriver;
 use cargo_reach::graph::CallGraph;
 use cargo_reach::output::{exit_code, print_findings};
+use cargo_reach::sarif::format_sarif;
 use cargo_reach::verdict::assess;
 use clap::{Parser, Subcommand};
 use semver::Version;
@@ -39,6 +40,9 @@ enum Command {
         /// Emit machine-readable JSON instead of human-readable output.
         #[arg(long)]
         json: bool,
+        /// Emit SARIF 2.1.0 instead of human-readable output.
+        #[arg(long, conflicts_with = "json")]
+        sarif: bool,
         /// Fail when any reachable vulnerability is found.
         #[arg(long)]
         deny_reachable: bool,
@@ -65,6 +69,7 @@ fn main() -> ExitCode {
             advisory_db,
             no_fetch,
             json,
+            sarif,
             deny_reachable,
             fetch_fix_diffs,
         } => match run_audit(
@@ -72,6 +77,7 @@ fn main() -> ExitCode {
             advisory_db,
             no_fetch,
             json,
+            sarif,
             deny_reachable,
             fetch_fix_diffs,
         ) {
@@ -89,6 +95,7 @@ fn run_audit(
     advisory_db: Option<PathBuf>,
     no_fetch: bool,
     json: bool,
+    sarif: bool,
     deny_reachable: bool,
     fetch_fix_diffs: bool,
 ) -> Result<i32> {
@@ -115,6 +122,15 @@ fn run_audit(
     let graph = CallGraph::build(&manifest_path)?;
     let diffs = DiffDeriver::from_metadata(&metadata, fetch_fix_diffs);
     let findings = assess(&advisories, &resolved, &graph, &diffs);
-    print_findings(&findings, json);
+    if sarif {
+        // Call-site paths are relative to the audited workspace.
+        let workspace_root = std::fs::canonicalize(&manifest_path)
+            .ok()
+            .and_then(|abs| abs.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        println!("{}", format_sarif(&findings, &graph, &workspace_root));
+    } else {
+        print_findings(&findings, json);
+    }
     Ok(exit_code(&findings, deny_reachable))
 }

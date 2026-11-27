@@ -20,7 +20,7 @@ path = "src/lib.rs"
 anyhow = "1"
 cargo_metadata = "0.19"
 clap = { version = "4", features = ["derive"] }
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

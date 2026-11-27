@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use cargo_metadata::{MetadataCommand, TargetKind};
+use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, FnArg, Item, ItemFn, Pat, Type, UseTree, Visibility};
 
@@ -41,11 +42,30 @@ struct Unresolved {
     candidate: Option<String>,
 }
 
+/// A source location: the file and 1-based line and column of a call
+/// site, as reported by `syn` spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSite {
+    pub file: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// One resolved call edge: the callee, and where in the caller's file
+/// the call is written.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Edge {
+    target: String,
+    file: PathBuf,
+    line: usize,
+    column: usize,
+}
+
 /// The call graph of a workspace.
 #[derive(Debug, Default)]
 pub struct CallGraph {
-    /// Resolved edges: caller path -> callee paths (sorted, deduplicated).
-    adjacency: HashMap<String, Vec<String>>,
+    /// Resolved edges: caller path -> edges (sorted, deduplicated).
+    adjacency: HashMap<String, Vec<Edge>>,
     /// Public entry points of workspace members, plus `main`.
     roots: HashSet<String>,
     /// Unresolved call sites per function.
@@ -131,6 +151,20 @@ impl CallGraph {
         visited.iter().any(|node| node.starts_with(&prefix))
     }
 
+    /// Where `caller` calls `callee`, if the edge exists. Used to
+    /// locate a reachable finding in the audited source.
+    pub fn call_site(&self, caller: &str, callee: &str) -> Option<CallSite> {
+        self.adjacency
+            .get(caller)?
+            .iter()
+            .find(|e| e.target == callee)
+            .map(|edge| CallSite {
+                file: edge.file.clone(),
+                line: edge.line,
+                column: edge.column,
+            })
+    }
+
     /// Breadth-first walk from the roots. Returns the visited set and
     /// the parent map used to rebuild witness chains.
     fn bfs(&self) -> (HashSet<String>, HashMap<String, String>) {
@@ -145,8 +179,9 @@ impl CallGraph {
             }
         }
         while let Some(current) = queue.pop_front() {
-            if let Some(callees) = self.adjacency.get(&current) {
-                for callee in callees {
+            if let Some(edges) = self.adjacency.get(&current) {
+                for edge in edges {
+                    let callee = &edge.target;
                     if visited.insert(callee.clone()) {
                         parent.insert(callee.clone(), current.clone());
                         queue.push_back(callee.clone());
@@ -210,6 +245,7 @@ impl CallGraph {
                 Vec::new(),
                 &ModuleScope::default(),
                 Path::new("src"),
+                Path::new("src/lib.rs"),
                 is_lib,
                 false,
             )
@@ -218,11 +254,17 @@ impl CallGraph {
     }
 }
 
-/// A call site as found in source, before resolution.
+/// A call site as found in source, before resolution. `line` and
+/// `column` are the 1-based position of the call expression.
 #[derive(Debug, Clone)]
 enum RawCall {
     /// `a::b::c()` or `c()`.
-    Path { segments: Vec<String>, text: String },
+    Path {
+        segments: Vec<String>,
+        text: String,
+        line: usize,
+        column: usize,
+    },
     /// `x.method()` or `self.method()`. `receiver_type` is the last
     /// segment of the receiver's type when known from a binding or
     /// parameter ascription, e.g. `SmallVec` for `let v: SmallVec = ...`.
@@ -230,15 +272,26 @@ enum RawCall {
         name: String,
         self_receiver: bool,
         receiver_type: Option<String>,
+        line: usize,
+        column: usize,
     },
     /// A call through a variable, field, or other non-path expression.
-    Other { text: String },
+    Other {
+        text: String,
+        line: usize,
+        column: usize,
+    },
     /// A call-like identifier found inside a macro invocation's token
     /// stream, e.g. `bar` in `foo! { bar(); }`. The macro may or may
     /// not emit a call to it, so it never resolves to a target; it is
     /// recorded as an unresolved candidate instead, which makes a
     /// query for a matching target `Unknown` rather than `Unreachable`.
-    Macro { text: String, candidate: String },
+    Macro {
+        text: String,
+        candidate: String,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// Everything recorded about one function definition.
@@ -252,6 +305,8 @@ struct FnInfo {
     is_test: bool,
     is_main: bool,
     is_lib: bool,
+    /// The source file the function is defined in.
+    file: PathBuf,
     calls: Vec<RawCall>,
     has_dyn: bool,
 }
@@ -309,6 +364,7 @@ impl Collector {
             Vec::new(),
             &ModuleScope::default(),
             dir,
+            src_path,
             is_lib,
             false,
         )
@@ -344,6 +400,7 @@ impl Collector {
             module_path,
             &ModuleScope::default(),
             &dir,
+            path,
             is_lib,
             test_only,
         )
@@ -357,6 +414,7 @@ impl Collector {
         module_path: Vec<String>,
         scope: &ModuleScope,
         dir: &Path,
+        file: &Path,
         is_lib: bool,
         test_only: bool,
     ) -> Result<()> {
@@ -406,6 +464,7 @@ impl Collector {
                                 child_path,
                                 &ModuleScope::default(),
                                 dir,
+                                file,
                                 is_lib,
                                 child_test_only,
                             )?;
@@ -431,6 +490,7 @@ impl Collector {
                         &module_path,
                         &scope,
                         None,
+                        file,
                         is_lib,
                         test_only || has_cfg_test(&item_fn.attrs),
                         None,
@@ -455,6 +515,7 @@ impl Collector {
                                 &module_path,
                                 &scope,
                                 type_name.clone(),
+                                file,
                                 is_lib,
                                 test_only,
                                 None,
@@ -483,6 +544,7 @@ impl Collector {
                                     &module_path,
                                     &scope,
                                     Some(trait_name.clone()),
+                                    file,
                                     is_lib,
                                     test_only,
                                     None,
@@ -541,7 +603,7 @@ impl Collector {
             }
         }
 
-        let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+        let mut adjacency: HashMap<String, Vec<Edge>> = HashMap::new();
         let mut unresolved: HashMap<String, Vec<Unresolved>> = HashMap::new();
         let mut roots: HashSet<String> = HashSet::new();
         // Every proper prefix of a node path is a module (or type) path,
@@ -572,9 +634,18 @@ impl Collector {
                     &self.dep_names,
                     &reexports,
                 ) {
-                    Resolved::Target(target) => {
+                    Resolved::Target {
+                        target,
+                        line,
+                        column,
+                    } => {
                         nodes.insert(target.clone());
-                        adjacency.entry(func.path.clone()).or_default().push(target);
+                        adjacency.entry(func.path.clone()).or_default().push(Edge {
+                            target,
+                            file: func.file.clone(),
+                            line,
+                            column,
+                        });
                     }
                     Resolved::Unresolved(site) => {
                         unresolved.entry(func.path.clone()).or_default().push(site);
@@ -582,9 +653,9 @@ impl Collector {
                 }
             }
         }
-        for callees in adjacency.values_mut() {
-            callees.sort();
-            callees.dedup();
+        for edges in adjacency.values_mut() {
+            edges.sort();
+            edges.dedup();
         }
         CallGraph {
             adjacency,
@@ -595,7 +666,11 @@ impl Collector {
 }
 
 enum Resolved {
-    Target(String),
+    Target {
+        target: String,
+        line: usize,
+        column: usize,
+    },
     Unresolved(Unresolved),
 }
 
@@ -610,12 +685,26 @@ fn resolve_call(
     dep_names: &HashSet<String>,
     reexports: &HashMap<String, String>,
 ) -> Resolved {
+    // The call's own position, carried through to the resolved edge.
+    let (line, column) = match call {
+        RawCall::Path { line, column, .. }
+        | RawCall::Method { line, column, .. }
+        | RawCall::Other { line, column, .. }
+        | RawCall::Macro { line, column, .. } => (*line, *column),
+    };
+    let resolved = |target: String| Resolved::Target {
+        target,
+        line,
+        column,
+    };
     match call {
-        RawCall::Macro { text, candidate } => Resolved::Unresolved(Unresolved {
+        RawCall::Macro {
+            text, candidate, ..
+        } => Resolved::Unresolved(Unresolved {
             text: text.clone(),
             candidate: Some(candidate.clone()),
         }),
-        RawCall::Other { text } => Resolved::Unresolved(Unresolved {
+        RawCall::Other { text, .. } => Resolved::Unresolved(Unresolved {
             text: text.clone(),
             candidate: None,
         }),
@@ -623,6 +712,7 @@ fn resolve_call(
             name,
             self_receiver,
             receiver_type,
+            ..
         } => {
             // A method call on a trait object can land on any
             // implementation, so it never resolves to one target.
@@ -637,7 +727,7 @@ fn resolve_call(
                     let key = format!("{ty}::{name}");
                     if let Some(paths) = by_last_two.get(&key) {
                         if paths.len() == 1 {
-                            return Resolved::Target(paths[0].clone());
+                            return resolved(paths[0].clone());
                         }
                     }
                 }
@@ -650,26 +740,26 @@ fn resolve_call(
                 if let Some(base) = func.scope.imports.get(ty) {
                     let candidate = format!("{base}::{name}");
                     if nodes.contains(&candidate) || is_dep_path(&candidate, dep_names) {
-                        return Resolved::Target(candidate);
+                        return resolved(candidate);
                     }
                 } else if type_names.contains(ty) {
                     let key = format!("{ty}::{name}");
                     if let Some(paths) = by_last_two.get(&key) {
                         if paths.len() == 1 {
-                            return Resolved::Target(paths[0].clone());
+                            return resolved(paths[0].clone());
                         }
                     }
                 }
             }
             match by_last.get(name.as_str()) {
-                Some(paths) if paths.len() == 1 => Resolved::Target(paths[0].clone()),
+                Some(paths) if paths.len() == 1 => resolved(paths[0].clone()),
                 _ => Resolved::Unresolved(Unresolved {
                     text: format!("{name}()"),
                     candidate: Some(name.clone()),
                 }),
             }
         }
-        RawCall::Path { segments, text } => {
+        RawCall::Path { segments, text, .. } => {
             let crate_name = func.path.split("::").next().unwrap_or("");
             let first = segments.first().map(String::as_str).unwrap_or("");
             let rest = &segments[1..];
@@ -702,11 +792,11 @@ fn resolve_call(
             // A call to a function in another workspace member, or to a
             // fully qualified local path as written.
             if nodes.contains(text) {
-                return Resolved::Target(text.clone());
+                return resolved(text.clone());
             }
             for candidate in &tries {
                 if nodes.contains(candidate) {
-                    return Resolved::Target(candidate.clone());
+                    return resolved(candidate.clone());
                 }
             }
             // A call through a re-exported path: `pub use inner::helper;`
@@ -714,7 +804,7 @@ fn resolve_call(
             for candidate in std::iter::once(text.as_str()).chain(tries.iter().map(String::as_str))
             {
                 if let Some(target) = expand_reexport(candidate, reexports, nodes, dep_names) {
-                    return Resolved::Target(target);
+                    return resolved(target);
                 }
             }
             // Imported name: `use dep::foo;` then `foo()`.
@@ -723,14 +813,14 @@ fn resolve_call(
                 parts.extend(rest.iter().cloned());
                 let expanded = join(&parts);
                 if nodes.contains(&expanded) {
-                    return Resolved::Target(expanded);
+                    return resolved(expanded);
                 }
                 if is_dep_path(&expanded, dep_names) {
-                    return Resolved::Target(expanded);
+                    return resolved(expanded);
                 }
                 // The import points at a re-exported path.
                 if let Some(target) = expand_reexport(&expanded, reexports, nodes, dep_names) {
-                    return Resolved::Target(target);
+                    return resolved(target);
                 }
             }
             // Unqualified call: try the crate root, then the current module.
@@ -738,31 +828,31 @@ fn resolve_call(
             root_parts.extend(segments.iter().cloned());
             let at_root = join(&root_parts);
             if nodes.contains(&at_root) {
-                return Resolved::Target(at_root);
+                return resolved(at_root);
             }
             let mut mod_parts = vec![crate_name.to_owned()];
             mod_parts.extend(func.module_path.iter().cloned());
             mod_parts.extend(segments.iter().cloned());
             let in_module = join(&mod_parts);
             if nodes.contains(&in_module) {
-                return Resolved::Target(in_module);
+                return resolved(in_module);
             }
             // Either may be a re-exported path.
             if let Some(target) = expand_reexport(&at_root, reexports, nodes, dep_names)
                 .or_else(|| expand_reexport(&in_module, reexports, nodes, dep_names))
             {
-                return Resolved::Target(target);
+                return resolved(target);
             }
             // Glob import: `use foo::*;` then `bar()`.
             for glob in &func.scope.globs {
                 let expanded = format!("{glob}::{text}");
                 if nodes.contains(&expanded) {
-                    return Resolved::Target(expanded);
+                    return resolved(expanded);
                 }
             }
             // A call into a dependency crate by its crate name.
             if dep_names.contains(first) {
-                return Resolved::Target(text.clone());
+                return resolved(text.clone());
             }
             // A call through a local type: `Foo::bar()` where `Foo` is a
             // struct, enum, or trait defined in this workspace.
@@ -770,7 +860,7 @@ fn resolve_call(
                 let key = segments[segments.len() - 2..].join("::");
                 if let Some(paths) = by_last_two.get(&key) {
                     if paths.len() == 1 {
-                        return Resolved::Target(paths[0].clone());
+                        return resolved(paths[0].clone());
                     }
                 }
             }
@@ -793,7 +883,7 @@ fn resolve_call(
                     .collect()
             };
             if suffix_hits.len() == 1 {
-                return Resolved::Target(suffix_hits[0].clone());
+                return resolved(suffix_hits[0].clone());
             }
             // Calls to `extern "C"` declarations are foreign calls.
             if segments.len() == 1 && func.scope.extern_fns.contains(&segments[0]) {
@@ -912,6 +1002,7 @@ fn analyze_fn(
     module_path: &[String],
     scope: &ModuleScope,
     impl_type: Option<String>,
+    file: &Path,
     is_lib: bool,
     test_only: bool,
     parent_path: Option<&str>,
@@ -944,6 +1035,7 @@ fn analyze_fn(
         module_path: module_path.to_vec(),
         scope: scope.clone(),
         impl_type: impl_type.clone(),
+        file: file.to_path_buf(),
         is_lib,
         calls: Vec::new(),
         has_dyn: false,
@@ -997,6 +1089,7 @@ fn analyze_fn(
         is_test: is_test || test_only,
         is_main,
         is_lib,
+        file: file.to_path_buf(),
         calls: visitor.calls,
         has_dyn: visitor.has_dyn,
     };
@@ -1010,6 +1103,7 @@ struct FnVisitor {
     module_path: Vec<String>,
     scope: ModuleScope,
     impl_type: Option<String>,
+    file: PathBuf,
     is_lib: bool,
     calls: Vec<RawCall>,
     has_dyn: bool,
@@ -1022,6 +1116,8 @@ struct FnVisitor {
 
 impl<'ast> Visit<'ast> for FnVisitor {
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        let start = node.span().start();
+        let (line, column) = (start.line, start.column + 1);
         match node.func.as_ref() {
             Expr::Path(path) if path.qself.is_none() => {
                 let segments: Vec<String> = path
@@ -1033,11 +1129,15 @@ impl<'ast> Visit<'ast> for FnVisitor {
                 if segments.len() == 1 && self.locals.contains(&segments[0]) {
                     self.calls.push(RawCall::Other {
                         text: segments[0].clone(),
+                        line,
+                        column,
                     });
                 } else {
                     self.calls.push(RawCall::Path {
                         text: segments.join("::"),
                         segments,
+                        line,
+                        column,
                     });
                 }
             }
@@ -1054,11 +1154,15 @@ impl<'ast> Visit<'ast> for FnVisitor {
                     name,
                     self_receiver: false,
                     receiver_type: None,
+                    line,
+                    column,
                 });
             }
             _ => {
                 self.calls.push(RawCall::Other {
                     text: "non-path callee".to_owned(),
+                    line,
+                    column,
                 });
             }
         }
@@ -1066,6 +1170,8 @@ impl<'ast> Visit<'ast> for FnVisitor {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let start = node.span().start();
+        let (line, column) = (start.line, start.column + 1);
         let self_receiver = matches!(
             node.receiver.as_ref(),
             Expr::Path(p)
@@ -1084,17 +1190,21 @@ impl<'ast> Visit<'ast> for FnVisitor {
             name: node.method.to_string(),
             self_receiver,
             receiver_type,
+            line,
+            column,
         });
         visit::visit_expr_method_call(self, node);
     }
 
     fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-        record_macro_calls(&mut self.calls, &node.mac);
+        let start = node.span().start();
+        record_macro_calls(&mut self.calls, &node.mac, start.line, start.column + 1);
         visit::visit_expr_macro(self, node);
     }
 
     fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
-        record_macro_calls(&mut self.calls, &node.mac);
+        let start = node.span().start();
+        record_macro_calls(&mut self.calls, &node.mac, start.line, start.column + 1);
         visit::visit_stmt_macro(self, node);
     }
 
@@ -1158,6 +1268,7 @@ impl<'ast> Visit<'ast> for FnVisitor {
             &self.module_path,
             &self.scope,
             self.impl_type.clone(),
+            &self.file,
             self.is_lib,
             false,
             Some(&self.own_path),
@@ -1184,7 +1295,7 @@ impl<'ast> Visit<'ast> for FnVisitor {
 /// `x.method(...)`. A method call records just the method name, so it
 /// taints any target with that final segment, the same scoping as any
 /// other unresolved method call.
-fn record_macro_calls(calls: &mut Vec<RawCall>, mac: &syn::Macro) {
+fn record_macro_calls(calls: &mut Vec<RawCall>, mac: &syn::Macro, line: usize, column: usize) {
     let name = mac
         .path
         .segments
@@ -1195,6 +1306,8 @@ fn record_macro_calls(calls: &mut Vec<RawCall>, mac: &syn::Macro) {
         calls.push(RawCall::Macro {
             text: format!("{name}! may call {candidate}"),
             candidate,
+            line,
+            column,
         });
     }
 }

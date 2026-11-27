@@ -14,7 +14,7 @@ pub fn print_findings(findings: &[Finding], json: bool) {
     }
 }
 
-fn format_finding(finding: &Finding) -> String {
+pub(crate) fn format_finding(finding: &Finding) -> String {
     let head = format!(
         "{} {} {}",
         finding.advisory.id, finding.advisory.crate_name, finding.version

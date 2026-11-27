@@ -60,6 +60,43 @@ fn finding<'a>(output: &'a Value, id: &str) -> &'a Value {
 
 #[test]
 #[ignore]
+fn e2e_sarif_output() {
+    let manifest = fixture("e2e-vuln").join("Cargo.toml");
+    let fetch = Command::new("cargo")
+        .args(["fetch", "--manifest-path"])
+        .arg(&manifest)
+        .status()
+        .expect("cargo fetch runs");
+    assert!(fetch.success(), "cargo fetch failed for e2e-vuln");
+
+    let binary = env!("CARGO_BIN_EXE_cargo-reach");
+    let output = Command::new(binary)
+        .args(["audit", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--advisory-db", "tests/fixtures", "--sarif"])
+        .output()
+        .expect("cargo-reach runs");
+    assert!(output.status.success(), "audit exits 0");
+    let doc: Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).expect("valid SARIF JSON");
+    assert_eq!(doc["version"], "2.1.0");
+    assert_eq!(doc["runs"][0]["tool"]["driver"]["name"], "cargo-reach");
+    let result = &doc["runs"][0]["results"][0];
+    assert_eq!(result["ruleId"], "RUSTSEC-2021-0003");
+    assert_eq!(result["level"], "error");
+    let location = &result["locations"][0]["physicalLocation"];
+    assert!(
+        location["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("src/main.rs"),
+        "location names the audited file"
+    );
+    assert_eq!(location["region"]["startLine"], 5);
+}
+
+#[test]
+#[ignore]
 fn e2e_reachable_smallvec() {
     let (ok, output) = audit("e2e-vuln", &[]);
     assert!(ok, "audit without --deny-reachable exits 0: {output}");

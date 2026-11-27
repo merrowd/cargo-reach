@@ -14,6 +14,7 @@ pub mod db;
 pub mod diff;
 pub mod graph;
 pub mod output;
+pub mod sarif;
 pub mod verdict;
 
 /// One vulnerability affecting one crate.
