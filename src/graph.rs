@@ -286,9 +286,14 @@ enum RawCall {
     /// not emit a call to it, so it never resolves to a target; it is
     /// recorded as an unresolved candidate instead, which makes a
     /// query for a matching target `Unknown` rather than `Unreachable`.
+    /// `receiver_type` is the last segment of the receiver's type for
+    /// a method-shaped call on a local of known type, e.g. `str` for
+    /// `title.trim()` where `title: &str`, so a known-pure std method
+    /// inside a macro does not taint either.
     Macro {
         text: String,
         candidate: String,
+        receiver_type: Option<String>,
         line: usize,
         column: usize,
     },
@@ -301,6 +306,11 @@ struct FnInfo {
     module_path: Vec<String>,
     scope: ModuleScope,
     impl_type: Option<String>,
+    /// Generic type parameter names in scope: the function's own plus
+    /// the enclosing impl or trait block's. A parameter named like a
+    /// standard library type shadows it, so the std allowlist in
+    /// `resolve_call` must not apply to such a name.
+    generic_params: HashSet<String>,
     is_pub: bool,
     is_test: bool,
     is_main: bool,
@@ -332,6 +342,10 @@ struct Collector {
     /// `pub use` re-exports, as written: re-exported full path ->
     /// target path. Chains are followed in `finish`.
     reexports: HashMap<String, String>,
+    /// Whether any workspace source defines a custom global allocator
+    /// (`#[global_allocator]`). Allocating standard library calls can
+    /// only run user code through such an allocator.
+    has_custom_allocator: bool,
 }
 
 impl Collector {
@@ -343,6 +357,7 @@ impl Collector {
             type_names: HashSet::new(),
             visited_files: HashSet::new(),
             reexports: HashMap::new(),
+            has_custom_allocator: false,
         }
     }
 
@@ -514,6 +529,7 @@ impl Collector {
                         test_only || has_cfg_test(&item_fn.attrs),
                         None,
                         &fn_returns,
+                        &HashSet::new(),
                     );
                     self.add_fn(info);
                     for nested_fn in nested {
@@ -522,6 +538,7 @@ impl Collector {
                 }
                 Item::Impl(item_impl) => {
                     let type_name = type_path_name(&item_impl.self_ty);
+                    let impl_generics = generic_param_names(&item_impl.generics);
                     for impl_item in &item_impl.items {
                         if let syn::ImplItem::Fn(method) = impl_item {
                             let (info, nested) = analyze_fn(
@@ -540,6 +557,7 @@ impl Collector {
                                 test_only,
                                 None,
                                 &fn_returns,
+                                &impl_generics,
                             );
                             self.add_fn(info);
                             for nested_fn in nested {
@@ -551,6 +569,7 @@ impl Collector {
                 Item::Trait(item_trait) => {
                     let trait_name = item_trait.ident.to_string();
                     self.type_names.insert(trait_name.clone());
+                    let trait_generics = generic_param_names(&item_trait.generics);
                     for trait_item in &item_trait.items {
                         if let syn::TraitItem::Fn(method) = trait_item {
                             if let Some(block) = &method.default {
@@ -570,6 +589,7 @@ impl Collector {
                                     test_only,
                                     None,
                                     &fn_returns,
+                                    &trait_generics,
                                 );
                                 self.add_fn(info);
                                 for nested_fn in nested {
@@ -587,6 +607,20 @@ impl Collector {
                 }
                 Item::Union(item_union) => {
                     self.type_names.insert(item_union.ident.to_string());
+                }
+                Item::Type(item_type) => {
+                    // A type alias shadows a standard library type of
+                    // the same name, so it counts as a workspace type
+                    // for the std allowlist guard.
+                    self.type_names.insert(item_type.ident.to_string());
+                }
+                Item::Static(item_static)
+                    if item_static
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.path().is_ident("global_allocator")) =>
+                {
+                    self.has_custom_allocator = true;
                 }
                 _ => {}
             }
@@ -638,6 +672,9 @@ impl Collector {
             }
         }
         let reexports = resolve_reexports(&self.reexports, &nodes, &prefixes, &self.dep_names);
+        // Allocating standard library calls can only run user code
+        // through a custom global allocator.
+        let default_allocator = !self.has_custom_allocator;
         for func in &self.fns {
             if func.is_lib && func.is_pub && !func.is_test {
                 roots.insert(func.path.clone());
@@ -655,6 +692,7 @@ impl Collector {
                     &self.type_names,
                     &self.dep_names,
                     &reexports,
+                    default_allocator,
                 ) {
                     Resolved::Target {
                         target,
@@ -672,6 +710,9 @@ impl Collector {
                     Resolved::Unresolved(site) => {
                         unresolved.entry(func.path.clone()).or_default().push(site);
                     }
+                    // A known-pure standard library call: no edge and
+                    // no unresolved site, it cannot reach any target.
+                    Resolved::Ignored => {}
                 }
             }
         }
@@ -694,6 +735,10 @@ enum Resolved {
         column: usize,
     },
     Unresolved(Unresolved),
+    /// A call proven to be a standard library function that cannot
+    /// reach workspace or dependency code: neither an edge nor an
+    /// unresolved site.
+    Ignored,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,6 +751,7 @@ fn resolve_call(
     type_names: &HashSet<String>,
     dep_names: &HashSet<String>,
     reexports: &HashMap<String, String>,
+    default_allocator: bool,
 ) -> Resolved {
     // The call's own position, carried through to the resolved edge.
     let (line, column) = match call {
@@ -721,11 +767,24 @@ fn resolve_call(
     };
     match call {
         RawCall::Macro {
-            text, candidate, ..
-        } => Resolved::Unresolved(Unresolved {
-            text: text.clone(),
-            candidate: Some(candidate.clone()),
-        }),
+            text,
+            candidate,
+            receiver_type,
+            ..
+        } => {
+            // A method call inside a macro on a local of a known
+            // standard library type, to a known-pure method, cannot
+            // reach a target whether or not the macro emits the call.
+            if let Some(ty) = receiver_type {
+                if std_call_is_pure(ty, candidate, func, type_names, default_allocator) {
+                    return Resolved::Ignored;
+                }
+            }
+            Resolved::Unresolved(Unresolved {
+                text: text.clone(),
+                candidate: Some(candidate.clone()),
+            })
+        }
         RawCall::Other { text, .. } => Resolved::Unresolved(Unresolved {
             text: text.clone(),
             candidate: None,
@@ -771,6 +830,14 @@ fn resolve_call(
                             return resolved(paths[0].clone());
                         }
                     }
+                }
+            }
+            // A method call on a value of a known standard library
+            // type, to a method that cannot call into workspace or
+            // dependency code, is not an unknown edge either.
+            if let Some(ty) = receiver_type {
+                if std_call_is_pure(ty, name, func, type_names, default_allocator) {
+                    return Resolved::Ignored;
                 }
             }
             match by_last.get(name.as_str()) {
@@ -914,6 +981,39 @@ fn resolve_call(
                     candidate: Some(text.clone()),
                 });
             }
+            // A call to a known-pure standard library constructor or
+            // helper cannot reach workspace or dependency code, so it
+            // is not an unknown edge. Only the two-segment
+            // `Type::method` form is covered here; a fully qualified
+            // `std::...::Type::method` call stays unresolved.
+            if segments.len() == 2
+                && std_call_is_pure(
+                    &segments[0],
+                    &segments[1],
+                    func,
+                    type_names,
+                    default_allocator,
+                )
+            {
+                return Resolved::Ignored;
+            }
+            // A call to a known-pure standard library module function,
+            // e.g. `fs::write` with `use std::fs`, is not an unknown
+            // edge either. The import must name a std module, so the
+            // expanded path is the real std function; an import of a
+            // different module of the same name does not match the
+            // table and stays unresolved.
+            if segments.len() == 2 {
+                if let Some(base) = func.scope.imports.get(&segments[0]) {
+                    let expanded = format!("{base}::{}", segments[1]);
+                    if let Some(purity) = std_module_fn_purity(&expanded) {
+                        let alloc_ok = matches!(purity, StdPurity::Pure) || default_allocator;
+                        if alloc_ok {
+                            return Resolved::Ignored;
+                        }
+                    }
+                }
+            }
             Resolved::Unresolved(Unresolved {
                 text: text.clone(),
                 candidate: Some(text.clone()),
@@ -926,6 +1026,113 @@ fn is_dep_path(path: &str, dep_names: &HashSet<String>) -> bool {
     path.split("::")
         .next()
         .is_some_and(|first| dep_names.contains(first))
+}
+
+/// How a standard library call relates to user code.
+enum StdPurity {
+    /// Never allocates and never calls user code: a plain constructor
+    /// or a read-only query.
+    Pure,
+    /// Allocates through the global allocator and nothing else, so it
+    /// can only run user code when the workspace defines a custom
+    /// `#[global_allocator]`.
+    Allocating,
+}
+
+/// A standard library `(type, method)` pair that provably cannot call
+/// into workspace or dependency code, and how it relates to the global
+/// allocator. The list is deliberately small: only constructors and
+/// helpers whose standard library implementation moves or reads data
+/// and never dispatches on a trait, drops a value, or runs a closure.
+/// Anything not listed stays an unresolved call.
+///
+/// One boundary, stated plainly: a few entries take `AsRef` arguments
+/// (`Path::new`, `PathBuf::push`), so a custom `AsRef` implementation
+/// on an argument could in theory run user code. The callee itself
+/// performs no dispatch on the receiver or on any value it owns; only
+/// the argument conversion is left unverified, the same boundary the
+/// module-function table below shares.
+fn std_method_purity(ty: &str, method: &str) -> Option<StdPurity> {
+    match (ty, method) {
+        // Constructors that never allocate.
+        ("Vec" | "String" | "Path" | "PathBuf", "new") | ("Mutex" | "RwLock", "new") => {
+            Some(StdPurity::Pure)
+        }
+        // Read-only queries.
+        ("str" | "String" | "Vec" | "slice", "is_empty") | ("str" | "String", "trim") => {
+            Some(StdPurity::Pure)
+        }
+        // Constructors and appends that allocate through the global
+        // allocator only.
+        ("Arc" | "Rc" | "Box", "new")
+        | ("Vec" | "String", "with_capacity")
+        | ("Vec" | "String" | "PathBuf", "push")
+        | ("String", "push_str") => Some(StdPurity::Allocating),
+        _ => None,
+    }
+}
+
+/// A standard library module function, by full path, that provably
+/// cannot call into workspace or dependency code. The list is grown
+/// from measured bindings: only functions that actually hide a verdict
+/// in a real audit. `fs::read` allocates its buffer through the global
+/// allocator; `fs::write` does not allocate. Both take `AsRef`
+/// arguments, so the same boundary as `std_method_purity` applies.
+fn std_module_fn_purity(path: &str) -> Option<StdPurity> {
+    match path {
+        "std::fs::write" => Some(StdPurity::Pure),
+        "std::fs::read" => Some(StdPurity::Allocating),
+        _ => None,
+    }
+}
+
+/// Whether the type name `ty` still names the standard library type in
+/// `func`: it must not be a workspace-defined type, a generic type
+/// parameter, or an import of a different type, and no glob import may
+/// be in scope to bring in a different type of the same name. An import
+/// of the name from `std`, `core`, or `alloc` leaves it naming std,
+/// but only when the import names the same type: `use foo::HashMap as
+/// Vec` is shadowing even though the written name matches the table.
+fn std_type_unshadowed(ty: &str, func: &FnInfo, type_names: &HashSet<String>) -> bool {
+    if type_names.contains(ty) || func.generic_params.contains(ty) {
+        return false;
+    }
+    if let Some(base) = func.scope.imports.get(ty) {
+        let names_same_type = base.rsplit("::").next().is_some_and(|last| last == ty);
+        return names_same_type
+            && (base.starts_with("std::")
+                || base.starts_with("core::")
+                || base.starts_with("alloc::"));
+    }
+    // A glob import could bring a non-std type of this name into scope.
+    func.scope.globs.is_empty()
+}
+
+/// Whether a call to `Type::method` (or a method call on a receiver of
+/// that type) is a known-pure standard library call. Allocating entries
+/// only count when the workspace uses the default global allocator.
+fn std_call_is_pure(
+    ty: &str,
+    method: &str,
+    func: &FnInfo,
+    type_names: &HashSet<String>,
+    default_allocator: bool,
+) -> bool {
+    let Some(purity) = std_method_purity(ty, method) else {
+        return false;
+    };
+    if matches!(purity, StdPurity::Allocating) && !default_allocator {
+        return false;
+    }
+    std_type_unshadowed(ty, func, type_names)
+}
+
+/// Names of the generic type parameters declared by `generics`.
+fn generic_param_names(generics: &syn::Generics) -> HashSet<String> {
+    generics
+        .type_params()
+        .map(|param| param.ident.to_string())
+        .collect()
 }
 
 /// Follow recorded `pub use` re-exports to their real definitions.
@@ -1116,6 +1323,7 @@ fn analyze_fn(
     test_only: bool,
     parent_path: Option<&str>,
     fn_returns: &HashMap<String, String>,
+    outer_generics: &HashSet<String>,
 ) -> (FnInfo, Vec<FnInfo>) {
     let name = item_fn.sig.ident.to_string();
     let path = match parent_path {
@@ -1138,6 +1346,11 @@ fn analyze_fn(
         .any(|attr| attr.path().is_ident("test"));
     let is_main =
         parent_path.is_none() && impl_type.is_none() && module_path.is_empty() && name == "main";
+    // Generic type parameters in scope: the function's own plus the
+    // enclosing impl or trait block's. Nested functions cannot use the
+    // enclosing function's parameters, so they get none here.
+    let mut generic_params = generic_param_names(&item_fn.sig.generics);
+    generic_params.extend(outer_generics.iter().cloned());
 
     let mut visitor = FnVisitor {
         own_path: path.clone(),
@@ -1209,6 +1422,7 @@ fn analyze_fn(
         module_path: module_path.to_vec(),
         scope: scope.clone(),
         impl_type,
+        generic_params,
         is_pub,
         is_test: is_test || test_only,
         is_main,
@@ -1335,13 +1549,25 @@ impl<'ast> Visit<'ast> for FnVisitor {
 
     fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
         let start = node.span().start();
-        record_macro_calls(&mut self.calls, &node.mac, start.line, start.column + 1);
+        record_macro_calls(
+            &mut self.calls,
+            &node.mac,
+            start.line,
+            start.column + 1,
+            &self.local_types,
+        );
         visit::visit_expr_macro(self, node);
     }
 
     fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
         let start = node.span().start();
-        record_macro_calls(&mut self.calls, &node.mac, start.line, start.column + 1);
+        record_macro_calls(
+            &mut self.calls,
+            &node.mac,
+            start.line,
+            start.column + 1,
+            &self.local_types,
+        );
         visit::visit_stmt_macro(self, node);
     }
 
@@ -1433,6 +1659,7 @@ impl<'ast> Visit<'ast> for FnVisitor {
             false,
             Some(&self.own_path),
             &self.fn_returns,
+            &HashSet::new(),
         );
         self.pending.append(&mut nested);
         self.pending.push(info);
@@ -1455,18 +1682,28 @@ impl<'ast> Visit<'ast> for FnVisitor {
 /// candidates, only call-shaped `name(...)`, `a::b(...)`, and
 /// `x.method(...)`. A method call records just the method name, so it
 /// taints any target with that final segment, the same scoping as any
-/// other unresolved method call.
-fn record_macro_calls(calls: &mut Vec<RawCall>, mac: &syn::Macro, line: usize, column: usize) {
+/// other unresolved method call, unless the receiver is a local of a
+/// known standard library type and the method is known-pure, in which
+/// case no candidate is recorded: whether or not the macro emits the
+/// call, it cannot reach a target.
+fn record_macro_calls(
+    calls: &mut Vec<RawCall>,
+    mac: &syn::Macro,
+    line: usize,
+    column: usize,
+    local_types: &HashMap<String, String>,
+) {
     let name = mac
         .path
         .segments
         .last()
         .map(|s| s.ident.to_string())
         .unwrap_or_default();
-    for candidate in macro_call_candidates(&mac.tokens) {
+    for (candidate, receiver_type) in macro_call_candidates(&mac.tokens, local_types) {
         calls.push(RawCall::Macro {
             text: format!("{name}! may call {candidate}"),
             candidate,
+            receiver_type,
             line,
             column,
         });
@@ -1478,16 +1715,31 @@ fn record_macro_calls(calls: &mut Vec<RawCall>, mac: &syn::Macro, line: usize, c
 /// nested inside macro arguments and inside nested macro invocations.
 /// Generic arguments (`foo::<T>()`) are skipped over. Keywords that
 /// can sit before a parenthesized group without being a call, such as
-/// `if (cond)`, are not candidates.
-fn macro_call_candidates(tokens: &proc_macro2::TokenStream) -> Vec<String> {
+/// `if (cond)`, are not candidates. Each candidate carries the type of
+/// its receiver when the call is a method call on a plain local of a
+/// known type: the token before the dot must be that local, not a
+/// field (`a.b.trim()`), a path (`a::b.trim()`), or a grouped
+/// expression (`foo(bar).trim()`), which the [`Flat::Close`] markers
+/// and the token before it rule out.
+fn macro_call_candidates(
+    tokens: &proc_macro2::TokenStream,
+    local_types: &HashMap<String, String>,
+) -> Vec<(String, Option<String>)> {
     let mut flat = Vec::new();
     flatten_tokens(tokens, &mut flat);
-    let mut candidates: Vec<String> = Vec::new();
+    let mut candidates: Vec<(String, Option<String>)> = Vec::new();
     let mut i = 0;
     while i < flat.len() {
         match &flat[i] {
             Flat::Ident(name) => {
-                if !NON_CALL_KEYWORDS.contains(&name.as_str()) {
+                // An ident right after a dot is a method name, handled
+                // by the dot branch below, not a path-call callee:
+                // without this, `title.trim()` records both
+                // `("trim", Some("str"))` and `("trim", None)`, and the
+                // second one taints the query the first one clears.
+                if !NON_CALL_KEYWORDS.contains(&name.as_str())
+                    && !(i > 0 && matches!(flat[i - 1], Flat::Punct('.', _)))
+                {
                     let mut parts = vec![name.clone()];
                     let mut j = i + 1;
                     while j + 2 < flat.len() {
@@ -1509,10 +1761,17 @@ fn macro_call_candidates(tokens: &proc_macro2::TokenStream) -> Vec<String> {
                         }
                     }
                     j = skip_angle_args(&flat, j);
+                    // A closing group marker between the name and the
+                    // opening paren is a parenthesized callee, as in
+                    // `(foo)()`: the call still names `foo`.
+                    while j < flat.len() && matches!(flat[j], Flat::Close) {
+                        j += 1;
+                    }
                     if j < flat.len() && matches!(flat[j], Flat::Paren) {
                         let candidate = parts.join("::");
-                        if !candidates.contains(&candidate) {
-                            candidates.push(candidate);
+                        let entry = (candidate, None);
+                        if !candidates.contains(&entry) {
+                            candidates.push(entry);
                         }
                     }
                 }
@@ -1523,10 +1782,15 @@ fn macro_call_candidates(tokens: &proc_macro2::TokenStream) -> Vec<String> {
                     if !NON_CALL_KEYWORDS.contains(&name.as_str()) {
                         let mut j = i + 2;
                         j = skip_angle_args(&flat, j);
+                        while j < flat.len() && matches!(flat[j], Flat::Close) {
+                            j += 1;
+                        }
                         if j < flat.len() && matches!(flat[j], Flat::Paren) {
                             let candidate = name.clone();
-                            if !candidates.contains(&candidate) {
-                                candidates.push(candidate);
+                            let receiver_type = macro_receiver_type(&flat, i, local_types);
+                            let entry = (candidate, receiver_type);
+                            if !candidates.contains(&entry) {
+                                candidates.push(entry);
                             }
                         }
                     }
@@ -1537,6 +1801,34 @@ fn macro_call_candidates(tokens: &proc_macro2::TokenStream) -> Vec<String> {
         }
     }
     candidates
+}
+
+/// The type of the receiver of a method call whose dot is at `dot` in
+/// the flattened token stream, when the receiver is a plain local of a
+/// known type. The token before the dot must be that local's name, and
+/// the token before that must not be an ident, a dot, a colon, or a
+/// group close, which would make it a field, a path, or a grouped
+/// expression instead. An opening paren before it is fine: the call is
+/// an argument like `foo(title.trim())`, where `title` still names the
+/// local.
+fn macro_receiver_type(
+    flat: &[Flat],
+    dot: usize,
+    local_types: &HashMap<String, String>,
+) -> Option<String> {
+    let receiver = match flat.get(dot.checked_sub(1)?) {
+        Some(Flat::Ident(ident)) => ident,
+        _ => return None,
+    };
+    if dot >= 2 {
+        match &flat[dot - 2] {
+            Flat::Ident(_) | Flat::Punct('.', _) | Flat::Punct(':', _) | Flat::Close => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    local_types.get(receiver).cloned()
 }
 
 /// If `flat[j]` opens generic arguments (`<...>`), the index just past
@@ -1566,13 +1858,19 @@ fn skip_angle_args(flat: &[Flat], mut j: usize) -> usize {
 
 /// One token of a macro invocation, flattened for call scanning. A
 /// parenthesized group becomes a [`Flat::Paren`] marker followed by its
-/// contents, so `foo(bar())` reads as `foo ( bar (`. Brace and bracket
-/// groups contribute only their contents, so a struct literal
-/// `Foo { x: 1 }` does not look like a call to `Foo`.
+/// contents, so `foo(bar())` reads as `foo ( bar (`. Every group also
+/// contributes a [`Flat::Close`] marker after its contents, so a
+/// receiver expression that ends with a group, like the `foo(bar)` in
+/// `foo(bar).trim()` or the `Foo { x: 1 }` in `Foo { x: 1 }.trim()`,
+/// is not mistaken for the plain local before the dot. Brace and
+/// bracket groups contribute only their contents plus the close
+/// marker, so a struct literal `Foo { x: 1 }` does not look like a
+/// call to `Foo`.
 enum Flat {
     Ident(String),
     Punct(char, proc_macro2::Spacing),
     Paren,
+    Close,
 }
 
 fn flatten_tokens(tokens: &proc_macro2::TokenStream, out: &mut Vec<Flat>) {
@@ -1583,6 +1881,7 @@ fn flatten_tokens(tokens: &proc_macro2::TokenStream, out: &mut Vec<Flat>) {
                     out.push(Flat::Paren);
                 }
                 flatten_tokens(&group.stream(), out);
+                out.push(Flat::Close);
             }
             proc_macro2::TokenTree::Ident(ident) => out.push(Flat::Ident(ident.to_string())),
             proc_macro2::TokenTree::Punct(punct) => {
@@ -1640,11 +1939,14 @@ fn pat_idents(pat: &Pat) -> Vec<String> {
 }
 
 /// Last segment of a path type, through references: `&SmallVec` gives
-/// `SmallVec`, `SmallVec<[u8; 4]>` gives `SmallVec`.
+/// `SmallVec`, `SmallVec<[u8; 4]>` gives `SmallVec`. A slice type gives
+/// `slice`, so a method call on a `&[T]` receiver can be matched
+/// against the standard library slice methods.
 fn type_last_segment(ty: &Type) -> Option<String> {
     match ty {
         Type::Path(type_path) => type_path.path.segments.last().map(|s| s.ident.to_string()),
         Type::Reference(type_ref) => type_last_segment(&type_ref.elem),
+        Type::Slice(_) => Some("slice".to_owned()),
         _ => None,
     }
 }
@@ -2207,5 +2509,299 @@ mod tests {
             reachable(&graph, "smallvec::SmallVec::insert_many"),
             ["testcrate::entry", "smallvec::SmallVec::insert_many"]
         );
+    }
+
+    #[test]
+    fn std_constructors_do_not_taint() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use std::path::{Path, PathBuf}; use std::sync::{Arc, Mutex}; use std::rc::Rc;
+             pub fn entry() {
+                 let _v = Vec::<u8>::new();
+                 let _s = String::new();
+                 let _p = Path::new(\"x\");
+                 let _b = PathBuf::new();
+                 let _a = Arc::new(1u32);
+                 let _m = Mutex::new(1u32);
+                 let _r = Rc::new(1u32);
+             }",
+            true,
+            &["dep_crate"],
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unreachable
+        );
+    }
+
+    #[test]
+    fn std_is_empty_and_push_do_not_taint() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use std::path::PathBuf;
+             pub fn entry(hook: &[String], mut home: PathBuf) {
+                 let mut items = Vec::<u8>::new();
+                 let _a = hook.is_empty();
+                 let _b = items.is_empty();
+                 items.push(1);
+                 home.push(\"x\");
+                 let mut text = String::new();
+                 text.push('a');
+                 text.push_str(\"b\");
+             }",
+            true,
+            &["dep_crate"],
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::is_empty"),
+            Reachability::Unreachable
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::push"),
+            Reachability::Unreachable
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::push_str"),
+            Reachability::Unreachable
+        );
+    }
+
+    #[test]
+    fn std_call_next_to_real_dep_call_still_reaches() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use dep_crate::Thing; pub fn entry() { let _v = Vec::<u8>::new(); Thing::new(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert_eq!(
+            reachable(&graph, "dep_crate::Thing::new"),
+            ["testcrate::entry", "dep_crate::Thing::new"]
+        );
+    }
+
+    #[test]
+    fn shadowed_std_type_stays_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "struct Vec; pub fn entry() { let _v = Vec::new(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn shadowed_std_type_via_import_stays_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "mod foo { pub struct Vec; } use foo::Vec; pub fn entry() { let _v = Vec::new(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn type_alias_shadowing_std_stays_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "type Vec = u8; pub fn entry() { let _v = Vec::new(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn renamed_import_to_another_std_type_stays_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use std::collections::HashMap as Vec; pub fn entry() { let _v = Vec::new(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn generic_param_named_like_std_stays_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "pub fn entry<Vec>() { let _v = Vec::new(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn custom_allocator_keeps_arc_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use std::alloc::{GlobalAlloc, Layout}; use std::sync::Arc;
+             struct Bump;
+             unsafe impl GlobalAlloc for Bump {
+                 unsafe fn alloc(&self, _layout: Layout) -> *mut u8 { std::ptr::null_mut() }
+                 unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+             }
+             #[global_allocator]
+             static ALLOC: Bump = Bump;
+             pub fn entry() { let _a = Arc::new(1u32); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn custom_allocator_keeps_vec_new_pure() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use std::alloc::{GlobalAlloc, Layout};
+             struct Bump;
+             unsafe impl GlobalAlloc for Bump {
+                 unsafe fn alloc(&self, _layout: Layout) -> *mut u8 { std::ptr::null_mut() }
+                 unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+             }
+             #[global_allocator]
+             static ALLOC: Bump = Bump;
+             pub fn entry() { let _v = Vec::<u8>::new(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::new"),
+            Reachability::Unreachable
+        );
+    }
+
+    #[test]
+    fn std_fs_functions_do_not_taint() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use std::fs; pub fn entry() { let _r = fs::read(\"x\"); let _w = fs::write(\"y\", b\"z\"); }",
+            true,
+            &["dep_crate"],
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::read"),
+            Reachability::Unreachable
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::write"),
+            Reachability::Unreachable
+        );
+    }
+
+    #[test]
+    fn non_std_module_named_fs_stays_unknown() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "mod foo {} use foo::fs; pub fn entry() { let _r = fs::read(\"x\"); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::read"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn custom_allocator_keeps_fs_read_unknown_but_not_fs_write() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "use std::alloc::{GlobalAlloc, Layout}; use std::fs;
+             struct Bump;
+             unsafe impl GlobalAlloc for Bump {
+                 unsafe fn alloc(&self, _layout: Layout) -> *mut u8 { std::ptr::null_mut() }
+                 unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+             }
+             #[global_allocator]
+             static ALLOC: Bump = Bump;
+             pub fn entry() { let _r = fs::read(\"x\"); let _w = fs::write(\"y\", b\"z\"); }",
+            true,
+            &["dep_crate"],
+        );
+        assert!(matches!(
+            graph.query("dep_crate::Thing::read"),
+            Reachability::Unknown { .. }
+        ));
+        assert_eq!(
+            graph.query("dep_crate::Thing::write"),
+            Reachability::Unreachable
+        );
+    }
+
+    #[test]
+    fn std_trim_does_not_taint() {
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "pub fn entry(title: &str) { let _t = title.trim(); }",
+            true,
+            &["dep_crate"],
+        );
+        assert_eq!(
+            graph.query("dep_crate::Thing::trim"),
+            Reachability::Unreachable
+        );
+    }
+
+    #[test]
+    fn macro_method_call_on_str_local_does_not_taint() {
+        let graph = lib("pub fn entry(title: &str) { m! { title.trim(); } }");
+        assert_eq!(
+            graph.query("testcrate::Thing::trim"),
+            Reachability::Unreachable
+        );
+    }
+
+    #[test]
+    fn macro_method_call_on_field_stays_unknown() {
+        let graph =
+            lib("pub struct Holder { title: String } pub fn entry(h: Holder) { m! { h.title.trim(); } }");
+        assert!(matches!(
+            graph.query("testcrate::Thing::trim"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn macro_method_call_on_grouped_receiver_stays_unknown() {
+        let graph = lib(
+            "pub fn entry(bar: String) { m! { foo(bar).trim(); } } fn foo(_: String) -> String { String::new() }",
+        );
+        assert!(matches!(
+            graph.query("testcrate::Thing::trim"),
+            Reachability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn macro_parenthesized_callee_still_taints() {
+        let graph = lib("pub fn entry() { m! { (bar)(); } } fn bar() {}");
+        assert!(matches!(
+            graph.query("testcrate::bar"),
+            Reachability::Unknown { .. }
+        ));
     }
 }

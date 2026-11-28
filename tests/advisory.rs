@@ -113,7 +113,9 @@ fn load_advisory_db_reads_fixture_tree() {
             "RUSTSEC-2021-0003",
             "RUSTSEC-2021-0145",
             "RUSTSEC-2026-0393",
-            "RUSTSEC-2026-0406"
+            "RUSTSEC-2026-0406",
+            "RUSTSEC-2026-9998",
+            "RUSTSEC-2026-9999"
         ]
     );
 }

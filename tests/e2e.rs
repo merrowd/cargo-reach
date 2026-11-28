@@ -342,6 +342,75 @@ fn e2e_machine_output_is_never_colored() {
 
 #[test]
 #[ignore]
+fn e2e_std_constructors_do_not_taint() {
+    // The fixture only calls standard library constructors and helpers
+    // (Vec::new, Arc::new, Path::new, is_empty, push), none of which
+    // can call itoa::Buffer::new, so the advisory is Unreachable.
+    // Before the std allowlist this was Unknown.
+    let (ok, output) = audit("e2e-stdnew", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2026-9999");
+    assert_eq!(found["version"], "1.0.11");
+    assert_eq!(found["verdict"], "Unreachable");
+}
+
+#[test]
+#[ignore]
+fn e2e_std_module_functions_do_not_taint() {
+    // The fixture only calls std::fs::read, std::fs::write and
+    // str::trim, none of which can call itoa::Buffer::read or
+    // itoa::Buffer::write, so the advisory is Unreachable.
+    let (ok, output) = audit("e2e-stdnew", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2026-9998");
+    assert_eq!(found["version"], "1.0.11");
+    assert_eq!(found["verdict"], "Unreachable");
+}
+
+#[test]
+#[ignore]
+fn e2e_shadowed_std_type_stays_unknown() {
+    // The fixture defines its own `struct Vec`, so `Vec::new()` there
+    // is not the standard library constructor and must stay Unknown.
+    let (ok, output) = audit("e2e-shadowed", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2026-9999");
+    assert_eq!(found["version"], "1.0.11");
+    assert!(
+        found["verdict"].get("Unknown").is_some(),
+        "shadowed Vec::new stays Unknown: {}",
+        found["verdict"]
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_custom_allocator_keeps_arc_unknown() {
+    // The fixture defines a custom global allocator, so Arc::new can
+    // run user code through it and must stay Unknown, even though
+    // Vec::new in the same fixture is still known-pure.
+    let (ok, output) = audit("e2e-allocator", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let found = finding(&output, "RUSTSEC-2026-9999");
+    assert_eq!(found["version"], "1.0.11");
+    assert!(
+        found["verdict"].get("Unknown").is_some(),
+        "Arc::new under a custom allocator stays Unknown: {}",
+        found["verdict"]
+    );
+    // fs::read allocates through the custom allocator too, so the
+    // read/write advisory stays Unknown as well.
+    let found = finding(&output, "RUSTSEC-2026-9998");
+    assert_eq!(found["version"], "1.0.11");
+    assert!(
+        found["verdict"].get("Unknown").is_some(),
+        "fs::read under a custom allocator stays Unknown: {}",
+        found["verdict"]
+    );
+}
+
+#[test]
+#[ignore]
 fn e2e_findings_sorted_by_importance() {
     let (ok, output) = audit("e2e-sorted", &[]);
     assert!(ok, "audit exits 0: {output}");
