@@ -1,31 +1,52 @@
 //! Human-readable and JSON output, plus the exit code / CI gate.
 
+use std::io::Write;
+
+use anstream::ColorChoice;
+use anstyle::{AnsiColor, Color, Style};
+
 use crate::{Finding, Verdict};
 
 /// Print findings to stdout: one short line per finding, or a JSON array
 /// when `json` is set. Prints nothing when there are no findings.
-pub fn print_findings(findings: &[Finding], json: bool) {
+///
+/// Human-readable lines paint the verdict word: reachable is red bold,
+/// unknown is yellow, unreachable is green, matching cargo's
+/// error/warning/success meaning. The color codes go through an
+/// [`anstream::AutoStream`], so `Auto` colors only on a terminal (and
+/// never with NO_COLOR set or TERM=dumb), `Always` forces color even
+/// when piped, and `Never` strips it. JSON output is never colored.
+pub fn print_findings(findings: &[Finding], json: bool, color: ColorChoice) {
     if json {
         println!("{}", format_json(findings));
     } else {
+        let mut out = anstream::AutoStream::new(std::io::stdout(), color);
         for finding in findings {
-            println!("{}", format_finding(finding));
+            writeln!(out, "{}", format_finding(finding, true)).expect("writing stdout");
         }
     }
 }
 
-pub(crate) fn format_finding(finding: &Finding) -> String {
+pub(crate) fn format_finding(finding: &Finding, color: bool) -> String {
     let head = format!(
         "{} {} {}",
         finding.advisory.id, finding.advisory.crate_name, finding.version
     );
+    let style = verdict_style(&finding.verdict);
+    let paint = |word: &str| {
+        if color {
+            format!("{style}{word}{style:#}")
+        } else {
+            word.to_owned()
+        }
+    };
     let line = match &finding.verdict {
         Verdict::Reachable { chain } if !chain.is_empty() => {
-            format!("{} reachable via {}", head, chain.join(" -> "))
+            format!("{} {} via {}", head, paint("reachable"), chain.join(" -> "))
         }
-        Verdict::Reachable { .. } => format!("{head} reachable"),
-        Verdict::Unreachable => format!("{head} unreachable"),
-        Verdict::Unknown { reason } => format!("{head} unknown: {reason}"),
+        Verdict::Reachable { .. } => format!("{head} {}", paint("reachable")),
+        Verdict::Unreachable => format!("{head} {}", paint("unreachable")),
+        Verdict::Unknown { reason } => format!("{head} {}: {reason}", paint("unknown")),
     };
     match &finding.upgrade_to {
         Some(fixed) => format!(
@@ -33,6 +54,16 @@ pub(crate) fn format_finding(finding: &Finding) -> String {
             finding.advisory.crate_name
         ),
         None => line,
+    }
+}
+
+fn verdict_style(verdict: &Verdict) -> Style {
+    match verdict {
+        Verdict::Reachable { .. } => Style::new()
+            .fg_color(Some(Color::Ansi(AnsiColor::Red)))
+            .bold(),
+        Verdict::Unknown { .. } => Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow))),
+        Verdict::Unreachable => Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green))),
     }
 }
 
@@ -83,12 +114,15 @@ mod tests {
 
     #[test]
     fn human_reachable_line_names_the_chain() {
-        let line = format_finding(&finding(Verdict::Reachable {
-            chain: vec![
-                "e2e_vuln::main".to_owned(),
-                "smallvec::SmallVec::insert_many".to_owned(),
-            ],
-        }));
+        let line = format_finding(
+            &finding(Verdict::Reachable {
+                chain: vec![
+                    "e2e_vuln::main".to_owned(),
+                    "smallvec::SmallVec::insert_many".to_owned(),
+                ],
+            }),
+            false,
+        );
         assert_eq!(
             line,
             "RUSTSEC-2021-0003 smallvec 1.6.0 reachable via e2e_vuln::main -> smallvec::SmallVec::insert_many (upgrade smallvec to 1.6.1)"
@@ -98,14 +132,43 @@ mod tests {
     #[test]
     fn human_unreachable_and_unknown_lines() {
         assert_eq!(
-            format_finding(&finding(Verdict::Unreachable)),
+            format_finding(&finding(Verdict::Unreachable), false),
             "RUSTSEC-2021-0003 smallvec 1.6.0 unreachable (upgrade smallvec to 1.6.1)"
         );
         assert_eq!(
-            format_finding(&finding(Verdict::Unknown {
-                reason: "advisory has no affected function data".to_owned()
-            })),
+            format_finding(
+                &finding(Verdict::Unknown {
+                    reason: "advisory has no affected function data".to_owned()
+                }),
+                false
+            ),
             "RUSTSEC-2021-0003 smallvec 1.6.0 unknown: advisory has no affected function data (upgrade smallvec to 1.6.1)"
+        );
+    }
+
+    #[test]
+    fn colored_lines_paint_only_the_verdict_word() {
+        assert_eq!(
+            format_finding(
+                &finding(Verdict::Reachable {
+                    chain: vec!["smallvec::SmallVec::insert_many".to_owned()],
+                }),
+                true
+            ),
+            "RUSTSEC-2021-0003 smallvec 1.6.0 \u{1b}[1m\u{1b}[31mreachable\u{1b}[0m via smallvec::SmallVec::insert_many (upgrade smallvec to 1.6.1)"
+        );
+        assert_eq!(
+            format_finding(&finding(Verdict::Unreachable), true),
+            "RUSTSEC-2021-0003 smallvec 1.6.0 \u{1b}[32munreachable\u{1b}[0m (upgrade smallvec to 1.6.1)"
+        );
+        assert_eq!(
+            format_finding(
+                &finding(Verdict::Unknown {
+                    reason: "advisory has no affected function data".to_owned()
+                }),
+                true
+            ),
+            "RUSTSEC-2021-0003 smallvec 1.6.0 \u{1b}[33munknown\u{1b}[0m: advisory has no affected function data (upgrade smallvec to 1.6.1)"
         );
     }
 
@@ -114,7 +177,7 @@ mod tests {
         let mut no_guidance = finding(Verdict::Unreachable);
         no_guidance.upgrade_to = None;
         assert_eq!(
-            format_finding(&no_guidance),
+            format_finding(&no_guidance, false),
             "RUSTSEC-2021-0003 smallvec 1.6.0 unreachable"
         );
     }

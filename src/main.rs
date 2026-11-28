@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anstream::ColorChoice;
 use anyhow::{Context, Result};
 use cargo_reach::advisory::load_advisory_db;
 use cargo_reach::db::resolve_db;
@@ -9,7 +10,27 @@ use cargo_reach::graph::CallGraph;
 use cargo_reach::output::{exit_code, print_findings};
 use cargo_reach::sarif::format_sarif;
 use cargo_reach::verdict::assess;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+/// When to color the human-readable output: auto (only on a terminal),
+/// always, or never. JSON and SARIF output are never colored.
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum ColorArg {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorArg {
+    fn choice(self) -> ColorChoice {
+        match self {
+            ColorArg::Auto => ColorChoice::Auto,
+            ColorArg::Always => ColorChoice::Always,
+            ColorArg::Never => ColorChoice::Never,
+        }
+    }
+}
 use semver::Version;
 
 #[derive(Parser)]
@@ -51,6 +72,9 @@ enum Command {
         /// unless the user opts in.
         #[arg(long)]
         fetch_fix_diffs: bool,
+        /// When to color the human-readable output.
+        #[arg(long, value_enum, default_value_t = ColorArg::Auto)]
+        color: ColorArg,
     },
 }
 
@@ -72,7 +96,8 @@ fn main() -> ExitCode {
             sarif,
             deny_reachable,
             fetch_fix_diffs,
-        } => match run_audit(
+            color,
+        } => match run_audit(AuditOptions {
             manifest_path,
             advisory_db,
             no_fetch,
@@ -80,7 +105,8 @@ fn main() -> ExitCode {
             sarif,
             deny_reachable,
             fetch_fix_diffs,
-        ) {
+            color: color.choice(),
+        }) {
             Ok(code) => ExitCode::from(code as u8),
             Err(err) => {
                 eprintln!("cargo-reach: {err:#}");
@@ -90,7 +116,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_audit(
+struct AuditOptions {
     manifest_path: Option<PathBuf>,
     advisory_db: Option<PathBuf>,
     no_fetch: bool,
@@ -98,9 +124,14 @@ fn run_audit(
     sarif: bool,
     deny_reachable: bool,
     fetch_fix_diffs: bool,
-) -> Result<i32> {
-    let manifest_path = manifest_path.unwrap_or_else(|| PathBuf::from("Cargo.toml"));
-    let db_path = resolve_db(advisory_db, !no_fetch)?;
+    color: ColorChoice,
+}
+
+fn run_audit(opts: AuditOptions) -> Result<i32> {
+    let manifest_path = opts
+        .manifest_path
+        .unwrap_or_else(|| PathBuf::from("Cargo.toml"));
+    let db_path = resolve_db(opts.advisory_db, !opts.no_fetch)?;
     let advisories = load_advisory_db(&db_path).with_context(|| {
         format!(
             "failed to load advisory database from {}",
@@ -120,9 +151,9 @@ fn run_audit(
         .collect();
 
     let graph = CallGraph::build(&manifest_path)?;
-    let diffs = DiffDeriver::from_metadata(&metadata, fetch_fix_diffs);
+    let diffs = DiffDeriver::from_metadata(&metadata, opts.fetch_fix_diffs);
     let findings = assess(&advisories, &resolved, &graph, &diffs);
-    if sarif {
+    if opts.sarif {
         // Call-site paths are relative to the audited workspace.
         let workspace_root = std::fs::canonicalize(&manifest_path)
             .ok()
@@ -130,7 +161,7 @@ fn run_audit(
             .unwrap_or_else(|| PathBuf::from("."));
         println!("{}", format_sarif(&findings, &graph, &workspace_root));
     } else {
-        print_findings(&findings, json);
+        print_findings(&findings, opts.json, opts.color);
     }
-    Ok(exit_code(&findings, deny_reachable))
+    Ok(exit_code(&findings, opts.deny_reachable))
 }

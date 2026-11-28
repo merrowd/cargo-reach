@@ -18,6 +18,8 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1"
+anstream = "1"
+anstyle = "1"
 cargo_metadata = "0.19"
 clap = { version = "4", features = ["derive"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }

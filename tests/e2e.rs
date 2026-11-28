@@ -187,3 +187,195 @@ fn e2e_unreachable_without_any_call_into_the_crate() {
     assert_eq!(found["version"], "0.4.9");
     assert_eq!(found["verdict"], "Unreachable");
 }
+
+/// Fetch a fixture's dependencies so their sources are on disk.
+fn fetch_deps(fixture_name: &str) {
+    let manifest = fixture(fixture_name).join("Cargo.toml");
+    let fetch = Command::new("cargo")
+        .args(["fetch", "--manifest-path"])
+        .arg(&manifest)
+        .status()
+        .expect("cargo fetch runs");
+    assert!(fetch.success(), "cargo fetch failed for {fixture_name}");
+}
+
+/// Run the binary with human-readable output (no --json), capturing
+/// stdout. `envs` sets extra environment variables for the child;
+/// NO_COLOR, CLICOLOR and CLICOLOR_FORCE are removed first so the
+/// color decision does not depend on the ambient environment.
+fn audit_human(fixture_name: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
+    fetch_deps(fixture_name);
+    let manifest = fixture(fixture_name).join("Cargo.toml");
+    let binary = env!("CARGO_BIN_EXE_cargo-reach");
+    let mut cmd = Command::new(binary);
+    cmd.args(["audit", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--advisory-db", "tests/fixtures"])
+        .args(extra_args)
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let output = cmd.output().expect("cargo-reach runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// Run the binary with stdout attached to a pty, via `script`, and
+/// capture what it prints. The pty turns \n into \r\n, so assertions
+/// use substrings, not whole lines.
+fn audit_tty(fixture_name: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> String {
+    fetch_deps(fixture_name);
+    let manifest = fixture(fixture_name).join("Cargo.toml");
+    let binary = env!("CARGO_BIN_EXE_cargo-reach");
+    let extra = if extra_args.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", extra_args.join(" "))
+    };
+    let command = format!(
+        "{binary} audit --manifest-path {} --advisory-db tests/fixtures{extra}",
+        manifest.display(),
+    );
+    let mut cmd = Command::new("script");
+    cmd.args(["-qec", &command, "/dev/null"])
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let output = cmd.output().expect("script runs");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+const ESC: &str = "\x1b[";
+
+#[test]
+#[ignore]
+fn e2e_human_output_is_colored_on_a_tty() {
+    let out = audit_tty("e2e-sorted", &[], &[("TERM", "xterm")]);
+    assert!(
+        out.contains("\u{1b}[1m\u{1b}[31mreachable\u{1b}[0m"),
+        "reachable is red bold on a tty: {out}"
+    );
+    assert!(
+        out.contains("\u{1b}[33munknown\u{1b}[0m"),
+        "unknown is yellow on a tty: {out}"
+    );
+    assert!(
+        out.contains("\u{1b}[32munreachable\u{1b}[0m"),
+        "unreachable is green on a tty: {out}"
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_human_output_is_plain_when_piped() {
+    let (_, out) = audit_human("e2e-sorted", &[], &[("TERM", "xterm")]);
+    assert!(!out.contains(ESC), "piped output has no color codes: {out}");
+}
+
+#[test]
+#[ignore]
+fn e2e_no_color_disables_color_on_a_tty() {
+    let out = audit_tty("e2e-sorted", &[], &[("TERM", "xterm"), ("NO_COLOR", "1")]);
+    assert!(!out.contains(ESC), "NO_COLOR disables color: {out}");
+}
+
+#[test]
+#[ignore]
+fn e2e_term_dumb_disables_color_on_a_tty() {
+    let out = audit_tty("e2e-sorted", &[], &[("TERM", "dumb")]);
+    assert!(!out.contains(ESC), "TERM=dumb disables color: {out}");
+}
+
+#[test]
+#[ignore]
+fn e2e_color_always_forces_color_when_piped() {
+    let (_, out) = audit_human("e2e-sorted", &["--color", "always"], &[("TERM", "xterm")]);
+    assert!(
+        out.contains("\u{1b}[1m\u{1b}[31mreachable\u{1b}[0m"),
+        "--color always colors even piped: {out}"
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_color_never_disables_color_on_a_tty() {
+    let out = audit_tty("e2e-sorted", &["--color", "never"], &[("TERM", "xterm")]);
+    assert!(!out.contains(ESC), "--color never disables color: {out}");
+}
+
+#[test]
+#[ignore]
+fn e2e_machine_output_is_never_colored() {
+    let (_, json) = audit_human("e2e-sorted", &["--color", "always", "--json"], &[]);
+    assert!(!json.contains(ESC), "--json stays uncolored: {json}");
+    let parsed: Value = serde_json::from_str(&json).expect("valid JSON");
+    assert!(parsed.is_array());
+
+    fetch_deps("e2e-sorted");
+    let manifest = fixture("e2e-sorted").join("Cargo.toml");
+    let binary = env!("CARGO_BIN_EXE_cargo-reach");
+    let output = Command::new(binary)
+        .args(["audit", "--manifest-path"])
+        .arg(&manifest)
+        .args([
+            "--advisory-db",
+            "tests/fixtures",
+            "--sarif",
+            "--color",
+            "always",
+        ])
+        .output()
+        .expect("cargo-reach runs");
+    let sarif = String::from_utf8_lossy(&output.stdout);
+    assert!(!sarif.contains(ESC), "--sarif stays uncolored: {sarif}");
+    let doc: Value = serde_json::from_str(&sarif).expect("valid SARIF JSON");
+    assert_eq!(doc["version"], "2.1.0");
+}
+
+#[test]
+#[ignore]
+fn e2e_findings_sorted_by_importance() {
+    let (ok, output) = audit("e2e-sorted", &[]);
+    assert!(ok, "audit exits 0: {output}");
+    let ids: Vec<&str> = output
+        .as_array()
+        .expect("output is a JSON array")
+        .iter()
+        .map(|f| f["advisory"]["id"].as_str().expect("id is a string"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "RUSTSEC-2021-0003",
+            "RUSTSEC-2021-0145",
+            "RUSTSEC-2026-0393"
+        ]
+    );
+    let verdicts: Vec<&str> = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            if f["verdict"].is_string() {
+                f["verdict"].as_str().unwrap()
+            } else {
+                f["verdict"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .next()
+                    .unwrap()
+                    .as_str()
+            }
+        })
+        .collect();
+    assert_eq!(verdicts, ["Reachable", "Unknown", "Unreachable"]);
+}

@@ -104,6 +104,8 @@ dependencies = [
 name = "cargo-reach"
 version = "0.1.0"
 dependencies = [
+ "anstream",
+ "anstyle",
  "anyhow",
  "cargo_metadata",
  "clap",

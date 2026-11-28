@@ -111,6 +111,7 @@ fn load_advisory_db_reads_fixture_tree() {
         ids,
         [
             "RUSTSEC-2021-0003",
+            "RUSTSEC-2021-0145",
             "RUSTSEC-2026-0393",
             "RUSTSEC-2026-0406"
         ]

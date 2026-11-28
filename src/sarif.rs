@@ -80,7 +80,7 @@ pub fn format_sarif(findings: &[Finding], graph: &CallGraph, workspace_root: &Pa
             rule_id: finding.advisory.id.clone(),
             level,
             message: Message {
-                text: format_finding(finding),
+                text: format_finding(finding, false),
             },
             locations,
         });

@@ -42,16 +42,22 @@ the build:
 RUSTSEC-2021-0003 smallvec 1.6.0 unreachable (upgrade smallvec to 1.6.1)
 ```
 
+Findings are listed most important first: reachable, then unknown, then
+unreachable. On a terminal the verdict word is colored like cargo does it:
+reachable in red bold, unknown in yellow, unreachable in green. Colors are
+off when the output is piped, and `--color` controls that explicitly.
+
 ## Verdicts
 
-Each advisory gets one verdict:
+Each advisory gets one verdict, listed most important first:
 
 - `reachable`, with the witness chain from a crate root to the vulnerable
-  function.
-- `unreachable`, proven unreachable from the audited code.
+  function. Shown in red bold on a terminal.
 - `unknown`, when it cannot be decided. Dynamic dispatch, function pointers,
   FFI, macro-expanded calls, and calls the analysis cannot resolve are
-  `unknown`, never `unreachable`.
+  `unknown`, never `unreachable`. Shown in yellow on a terminal.
+- `unreachable`, proven unreachable from the audited code. Shown in green
+  on a terminal.
 
 ## Options
 
@@ -63,7 +69,14 @@ cargo reach audit --json                   machine-readable output
 cargo reach audit --sarif                  SARIF 2.1.0 output, for code scanning
 cargo reach audit --deny-reachable         exit non-zero if anything is reachable
 cargo reach audit --fetch-fix-diffs        fetch fix-commit patches from GitHub
+cargo reach audit --color <auto|always|never>
+                                           color the verdict word (default: auto)
 ```
+
+`--color auto` colors only when stdout is a terminal, and never with
+`NO_COLOR` set or `TERM=dumb`. `--color always` forces color even when
+piped, `--color never` turns it off. `--json` and `--sarif` output is
+never colored.
 
 `--sarif` writes the findings as a SARIF document to stdout, with the witness
 chain in each result message and the call site as its location. Redirect it to

@@ -1,0 +1,12 @@
+[package]
+name = "e2e-sorted"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone fixture crate, not part of the cargo-reach workspace.
+[workspace]
+
+[dependencies]
+smallvec = "=1.6.0"
+atty = "=0.2.14"
+zstd = "=0.4.9"

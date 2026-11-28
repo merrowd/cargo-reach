@@ -76,7 +76,29 @@ pub fn assess(
         }
     }
 
+    sort_findings(&mut findings);
     findings
+}
+
+/// Sort findings by importance: reachable first, then unknown, then
+/// unreachable. Within a verdict group the order is by advisory id, so
+/// the output is stable no matter what order the advisories were
+/// discovered in. No severity data is parsed, so there is no finer
+/// ranking inside a group.
+pub(crate) fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|a, b| {
+        verdict_rank(&a.verdict)
+            .cmp(&verdict_rank(&b.verdict))
+            .then_with(|| a.advisory.id.cmp(&b.advisory.id))
+    });
+}
+
+fn verdict_rank(verdict: &Verdict) -> u8 {
+    match verdict {
+        Verdict::Reachable { .. } => 0,
+        Verdict::Unknown { .. } => 1,
+        Verdict::Unreachable => 2,
+    }
 }
 
 /// The smallest version that fixes the advisory for `current`: the
@@ -232,6 +254,57 @@ mod tests {
                 .collect::<Vec<_>>(),
             &Version::parse(current).unwrap(),
         )
+    }
+
+    #[test]
+    fn findings_sort_reachable_then_unknown_then_unreachable() {
+        fn mk_finding(id: &str, verdict: Verdict) -> Finding {
+            Finding {
+                advisory: Advisory {
+                    id: id.to_owned(),
+                    crate_name: "demo".to_owned(),
+                    title: "Test advisory".to_owned(),
+                    patched: Vec::new(),
+                    unaffected: Vec::new(),
+                    affected_functions: Vec::new(),
+                    aliases: Vec::new(),
+                    references: Vec::new(),
+                },
+                version: Version::parse("1.0.0").unwrap(),
+                verdict,
+                upgrade_to: None,
+            }
+        }
+
+        let mut findings = vec![
+            mk_finding("RUSTSEC-2026-0003", Verdict::Unreachable),
+            mk_finding(
+                "RUSTSEC-2026-0001",
+                Verdict::Unknown {
+                    reason: "x".to_owned(),
+                },
+            ),
+            mk_finding("RUSTSEC-2026-0002", Verdict::Reachable { chain: vec![] }),
+            mk_finding("RUSTSEC-2026-0004", Verdict::Reachable { chain: vec![] }),
+            mk_finding(
+                "RUSTSEC-2026-0005",
+                Verdict::Unknown {
+                    reason: "y".to_owned(),
+                },
+            ),
+        ];
+        sort_findings(&mut findings);
+        let ids: Vec<&str> = findings.iter().map(|f| f.advisory.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "RUSTSEC-2026-0002",
+                "RUSTSEC-2026-0004",
+                "RUSTSEC-2026-0001",
+                "RUSTSEC-2026-0005",
+                "RUSTSEC-2026-0003",
+            ]
+        );
     }
 
     #[test]
