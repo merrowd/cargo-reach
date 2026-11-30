@@ -22,6 +22,10 @@ anstream = "1"
 anstyle = "1"
 cargo_metadata = "0.19"
 clap = { version = "4", features = ["derive"] }
+# CVSS vectors (v3 and v4) scored to their qualitative band, so findings
+# can show the advisory's severity. Scoring by hand would mean
+# re-implementing the v4 tables; this is the RustSec team's crate.
+cvss = "2"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 semver = { version = "1", features = ["serde"] }

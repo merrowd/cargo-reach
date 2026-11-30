@@ -806,6 +806,7 @@ index 0f5ef69c..ab940645 100644
             affected_functions: Vec::new(),
             aliases: Vec::new(),
             references: Vec::new(),
+            severity: None,
         }
     }
 

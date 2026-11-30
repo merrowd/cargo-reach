@@ -83,8 +83,8 @@ pub fn assess(
 /// Sort findings by importance: reachable first, then unknown, then
 /// unreachable. Within a verdict group the order is by advisory id, so
 /// the output is stable no matter what order the advisories were
-/// discovered in. No severity data is parsed, so there is no finer
-/// ranking inside a group.
+/// discovered in. Severity is shown per finding but does not change
+/// the order.
 pub(crate) fn sort_findings(findings: &mut [Finding]) {
     findings.sort_by(|a, b| {
         verdict_rank(&a.verdict)
@@ -269,6 +269,7 @@ mod tests {
                     affected_functions: Vec::new(),
                     aliases: Vec::new(),
                     references: Vec::new(),
+                    severity: None,
                 },
                 version: Version::parse("1.0.0").unwrap(),
                 verdict,
@@ -364,6 +365,7 @@ mod tests {
             affected_functions: functions,
             aliases: Vec::new(),
             references: Vec::new(),
+            severity: None,
         }
     }
 

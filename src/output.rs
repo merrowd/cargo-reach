@@ -40,13 +40,28 @@ pub(crate) fn format_finding(finding: &Finding, color: bool) -> String {
             word.to_owned()
         }
     };
+    // The advisory's severity, when it names one, rides right after
+    // the verdict word: `reachable (high) via ...`. Advisories without
+    // one print exactly as before.
+    let severity = match finding.advisory.severity {
+        Some(severity) => format!(" ({severity})"),
+        None => String::new(),
+    };
     let line = match &finding.verdict {
         Verdict::Reachable { chain } if !chain.is_empty() => {
-            format!("{} {} via {}", head, paint("reachable"), chain.join(" -> "))
+            format!(
+                "{} {}{} via {}",
+                head,
+                paint("reachable"),
+                severity,
+                chain.join(" -> ")
+            )
         }
-        Verdict::Reachable { .. } => format!("{head} {}", paint("reachable")),
-        Verdict::Unreachable => format!("{head} {}", paint("unreachable")),
-        Verdict::Unknown { reason } => format!("{head} {}: {reason}", paint("unknown")),
+        Verdict::Reachable { .. } => format!("{head} {}{}", paint("reachable"), severity),
+        Verdict::Unreachable => format!("{head} {}{}", paint("unreachable"), severity),
+        Verdict::Unknown { reason } => {
+            format!("{head} {}{}: {reason}", paint("unknown"), severity)
+        }
     };
     match &finding.upgrade_to {
         Some(fixed) => format!(
@@ -105,6 +120,7 @@ mod tests {
                 }],
                 aliases: Vec::new(),
                 references: Vec::new(),
+                severity: None,
             },
             version: Version::parse("1.6.0").unwrap(),
             verdict,
@@ -183,6 +199,24 @@ mod tests {
     }
 
     #[test]
+    fn human_line_shows_severity_when_present() {
+        let mut with_severity = finding(Verdict::Reachable {
+            chain: vec!["smallvec::SmallVec::insert_many".to_owned()],
+        });
+        with_severity.advisory.severity = Some(crate::Severity::High);
+        assert_eq!(
+            format_finding(&with_severity, false),
+            "RUSTSEC-2021-0003 smallvec 1.6.0 reachable (high) via smallvec::SmallVec::insert_many (upgrade smallvec to 1.6.1)"
+        );
+        let mut unreachable = finding(Verdict::Unreachable);
+        unreachable.advisory.severity = Some(crate::Severity::Critical);
+        assert_eq!(
+            format_finding(&unreachable, false),
+            "RUSTSEC-2021-0003 smallvec 1.6.0 unreachable (critical) (upgrade smallvec to 1.6.1)"
+        );
+    }
+
+    #[test]
     fn json_output_is_an_array_of_findings() {
         let parsed: serde_json::Value =
             serde_json::from_str(&format_json(&[finding(Verdict::Unreachable)])).unwrap();
@@ -190,6 +224,19 @@ mod tests {
         assert_eq!(parsed[0]["advisory"]["id"], "RUSTSEC-2021-0003");
         assert_eq!(parsed[0]["version"], "1.6.0");
         assert_eq!(parsed[0]["verdict"], "Unreachable");
+        assert!(
+            parsed[0]["advisory"].get("severity").is_none(),
+            "no severity means no severity key, not a null"
+        );
+    }
+
+    #[test]
+    fn json_output_carries_severity_when_present() {
+        let mut with_severity = finding(Verdict::Unreachable);
+        with_severity.advisory.severity = Some(crate::Severity::High);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&format_json(&[with_severity])).unwrap();
+        assert_eq!(parsed[0]["advisory"]["severity"], "high");
     }
 
     #[test]

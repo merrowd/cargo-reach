@@ -15,7 +15,10 @@ pub mod diff;
 pub mod graph;
 pub mod output;
 pub mod sarif;
+pub mod severity;
 pub mod verdict;
+
+pub use severity::Severity;
 
 /// One vulnerability affecting one crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,11 @@ pub struct Advisory {
     /// Links from the advisory: its own URL first, then its references.
     /// A fix-commit URL here is what the diff fallback fetches.
     pub references: Vec<String>,
+    /// Qualitative severity from the advisory's CVSS vector, when it
+    /// carries one. None means the advisory names no severity, not that
+    /// the issue is harmless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
 }
 
 /// One function an advisory marks as vulnerable.

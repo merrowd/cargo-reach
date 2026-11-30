@@ -16,6 +16,7 @@ use semver::VersionReq;
 use serde::Deserialize;
 use walkdir::WalkDir;
 
+use crate::severity::severity_from_cvss;
 use crate::{Advisory, AffectedFunction};
 
 /// Parse one RustSec advisory file.
@@ -74,6 +75,13 @@ pub fn parse_rustsec_advisory(text: &str) -> Result<Advisory> {
         })
         .unwrap_or_default();
 
+    // Severity comes from the CVSS vector when the advisory carries one.
+    // A missing or unparseable vector means no severity, never a guess.
+    let severity = advisory
+        .get("cvss")
+        .and_then(|v| v.as_str())
+        .and_then(severity_from_cvss);
+
     Ok(Advisory {
         id,
         crate_name,
@@ -83,6 +91,7 @@ pub fn parse_rustsec_advisory(text: &str) -> Result<Advisory> {
         affected_functions,
         aliases,
         references,
+        severity,
     })
 }
 
@@ -130,6 +139,22 @@ pub fn parse_osv_advisory(json: &str) -> Result<Advisory> {
             .filter_map(|r| r.url.clone())
             .filter(|url| !url.is_empty())
             .collect(),
+        severity: osv_severity(&osv.severity),
+    })
+}
+
+/// Severity from an OSV severity list: the first entry that yields one.
+/// CVSS entries carry a vector; anything else is tried as a plain
+/// numeric score. An empty list means no severity.
+fn osv_severity(entries: &[OsvSeverity]) -> Option<crate::Severity> {
+    entries.iter().find_map(|entry| {
+        severity_from_cvss(&entry.score).or_else(|| {
+            entry
+                .score
+                .parse::<f64>()
+                .ok()
+                .map(crate::severity::severity_from_score)
+        })
     })
 }
 
@@ -283,6 +308,14 @@ struct OsvAdvisory {
     affected: Vec<OsvAffected>,
     #[serde(default)]
     references: Vec<OsvReference>,
+    #[serde(default)]
+    severity: Vec<OsvSeverity>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsvSeverity {
+    #[serde(default)]
+    score: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,6 +380,55 @@ unaffected = ["< 1.0.0"]
         assert_eq!(advisory.patched, [VersionReq::parse(">= 1.2.3").unwrap()]);
         assert_eq!(advisory.unaffected, [VersionReq::parse("< 1.0.0").unwrap()]);
         assert!(advisory.affected_functions.is_empty());
+    }
+
+    #[test]
+    fn rustsec_cvss_vector_becomes_severity() {
+        let text = r#"```toml
+[advisory]
+id = "RUSTSEC-2000-0005"
+package = "demo"
+cvss = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+```
+
+# Demo title
+"#;
+        let advisory = parse_rustsec_advisory(text).unwrap();
+        assert_eq!(advisory.severity, Some(crate::Severity::Critical));
+    }
+
+    #[test]
+    fn rustsec_without_cvss_has_no_severity() {
+        let advisory = parse_rustsec_advisory(SIMPLE).unwrap();
+        assert_eq!(advisory.severity, None);
+    }
+
+    #[test]
+    fn osv_severity_list_becomes_severity() {
+        let json = r#"{
+            "id": "GHSA-0000-0000-0000",
+            "summary": "Demo",
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}],
+            "affected": [{
+                "package": {"name": "demo", "ecosystem": "crates.io"},
+                "ranges": [{"type": "SEMVER", "events": [{"fixed": "1.2.3"}]}]
+            }]
+        }"#;
+        let advisory = parse_osv_advisory(json).unwrap();
+        assert_eq!(advisory.severity, Some(crate::Severity::High));
+    }
+
+    #[test]
+    fn osv_without_severity_has_none() {
+        let json = r#"{
+            "id": "GHSA-0000-0000-0000",
+            "affected": [{
+                "package": {"name": "demo", "ecosystem": "crates.io"},
+                "ranges": [{"type": "SEMVER", "events": [{"fixed": "1.2.3"}]}]
+            }]
+        }"#;
+        let advisory = parse_osv_advisory(json).unwrap();
+        assert_eq!(advisory.severity, None);
     }
 
     #[test]

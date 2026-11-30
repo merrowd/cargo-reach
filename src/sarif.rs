@@ -5,6 +5,8 @@
 //! into the vulnerable function in the audited source; unknown findings
 //! are `warning` and unreachable ones `note`, both without a location
 //! since no call site names them. The witness chain is in the message.
+//! A rule also carries the advisory's severity in its properties when
+//! the advisory names one; the result `level` stays verdict-based.
 
 use std::path::Path;
 
@@ -12,7 +14,7 @@ use serde::Serialize;
 
 use crate::graph::CallGraph;
 use crate::output::format_finding;
-use crate::{Finding, Verdict};
+use crate::{Finding, Severity, Verdict};
 
 /// Render findings as a SARIF 2.1.0 document.
 ///
@@ -41,6 +43,7 @@ pub fn format_sarif(findings: &[Finding], graph: &CallGraph, workspace_root: &Pa
                     .filter(|uri| !uri.is_empty()),
                 properties: RuleProperties {
                     crate_name: finding.advisory.crate_name.clone(),
+                    severity: finding.advisory.severity,
                 },
             });
         }
@@ -149,6 +152,10 @@ struct SarifRule {
 struct RuleProperties {
     #[serde(rename = "crate")]
     crate_name: String,
+    /// The advisory's CVSS severity band, when it names one. Omitted
+    /// otherwise; the result `level` stays verdict-based.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<Severity>,
 }
 
 #[derive(Serialize)]
@@ -212,6 +219,7 @@ mod tests {
             }],
             aliases: Vec::new(),
             references: vec!["https://rustsec.org/advisories/RUSTSEC-2021-0003.html".to_owned()],
+            severity: None,
         }
     }
 
@@ -312,6 +320,34 @@ mod tests {
         assert_eq!(results[1]["level"], "note");
         assert!(results[0].get("locations").is_none());
         assert!(results[1].get("locations").is_none());
+    }
+
+    #[test]
+    fn rule_carries_severity_when_present_and_omits_it_otherwise() {
+        let graph = reachable_graph();
+        let mut with_severity = finding(Verdict::Unreachable);
+        with_severity.advisory.severity = Some(Severity::High);
+        let doc = parse(&format_sarif(
+            &[with_severity, finding(Verdict::Unreachable)],
+            &graph,
+            Path::new(""),
+        ));
+        // Both findings share one rule (same advisory id), so the rule
+        // is the one from the first finding and carries its severity.
+        let rules = doc["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["properties"]["severity"], "high");
+        assert_eq!(rules[0]["properties"]["crate"], "smallvec");
+
+        let doc = parse(&format_sarif(
+            &[finding(Verdict::Unreachable)],
+            &graph,
+            Path::new(""),
+        ));
+        let rule = &doc["runs"][0]["tool"]["driver"]["rules"][0];
+        assert!(rule["properties"].get("severity").is_none());
     }
 
     #[test]
