@@ -61,8 +61,36 @@ fn updates_existing_clone() {
     let dest = base.join("db");
     ensure_db(&dest, remote.to_str().unwrap()).unwrap();
     commit_file(&remote, "crates/demo/RUSTSEC-2000-0002.md", "second");
+    // The clone was just fetched, so the second call would skip the
+    // pull. Backdate the last fetch so it counts as stale.
+    backdate_fetch_head(&dest);
     ensure_db(&dest, remote.to_str().unwrap()).unwrap();
     assert!(dest.join("crates/demo/RUSTSEC-2000-0002.md").exists());
+}
+
+/// Pretend the last fetch happened two days ago, by backdating both
+/// files the freshness check reads: `.git/FETCH_HEAD`, written by a
+/// pull, and `.git/index`, written by a fresh clone's checkout.
+fn backdate_fetch_head(db: &Path) {
+    for name in ["FETCH_HEAD", "index"] {
+        let status = Command::new("touch")
+            .args(["-d", "2 days ago"])
+            .arg(db.join(".git").join(name))
+            .status()
+            .expect("touch runs");
+        assert!(status.success());
+    }
+}
+
+#[test]
+fn skips_update_when_fresh() {
+    let base = tmpdir("fresh");
+    let remote = make_remote(&base.join("remote"));
+    let dest = base.join("db");
+    ensure_db(&dest, remote.to_str().unwrap()).unwrap();
+    commit_file(&remote, "crates/demo/RUSTSEC-2000-0002.md", "second");
+    ensure_db(&dest, remote.to_str().unwrap()).unwrap();
+    assert!(!dest.join("crates/demo/RUSTSEC-2000-0002.md").exists());
 }
 
 #[test]
@@ -72,6 +100,9 @@ fn failed_update_keeps_cached_copy() {
     let dest = base.join("db");
     ensure_db(&dest, remote.to_str().unwrap()).unwrap();
     fs::remove_dir_all(&remote).unwrap();
+    // Backdate the last fetch so the second call tries the pull
+    // (and fails) instead of skipping it as fresh.
+    backdate_fetch_head(&dest);
     ensure_db(&dest, remote.to_str().unwrap()).unwrap();
     assert!(dest.join("crates/demo/RUSTSEC-2000-0001.md").exists());
 }
