@@ -62,6 +62,9 @@ struct Edge {
     column: usize,
 }
 
+/// Cached BFS traversal: visited set plus parent map for witness chains.
+type BfsResult = (HashSet<String>, HashMap<String, String>);
+
 /// The call graph of a workspace.
 #[derive(Debug, Default)]
 pub struct CallGraph {
@@ -75,7 +78,7 @@ pub struct CallGraph {
     /// query: an audit asks about hundreds of functions, and the
     /// traversal is the same for all of them. The graph is immutable
     /// after building, so the cached traversal stays valid.
-    bfs_cache: RefCell<Option<(HashSet<String>, HashMap<String, String>)>>,
+    bfs_cache: RefCell<Option<BfsResult>>,
 }
 
 impl CallGraph {
@@ -143,7 +146,7 @@ impl CallGraph {
             chain.reverse();
             return Reachability::Reachable { chain };
         }
-        if let Some(reason) = self.hidden_by_unresolved(&visited, target) {
+        if let Some(reason) = self.hidden_by_unresolved(visited, target) {
             return Reachability::Unknown { reason };
         }
         // The target was not reached and no visited function has an
@@ -181,7 +184,7 @@ impl CallGraph {
     /// the parent map used to rebuild witness chains.
     /// The BFS from the roots, computed once and reused by every
     /// query. The traversal does not depend on the target.
-    fn bfs_cached(&self) -> std::cell::Ref<'_, (HashSet<String>, HashMap<String, String>)> {
+    fn bfs_cached(&self) -> std::cell::Ref<'_, BfsResult> {
         if self.bfs_cache.borrow().is_none() {
             let bfs = self.bfs();
             *self.bfs_cache.borrow_mut() = Some(bfs);
