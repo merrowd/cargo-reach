@@ -150,7 +150,7 @@ fn run_audit(opts: AuditOptions) -> Result<i32> {
         .map(|package| (package.name.clone(), package.version.clone()))
         .collect();
 
-    let graph = CallGraph::build(&manifest_path)?;
+    let graph = CallGraph::build_with_metadata(&metadata)?;
     let diffs = DiffDeriver::from_metadata(&metadata, opts.fetch_fix_diffs);
     let findings = assess(&advisories, &resolved, &graph, &diffs);
     if opts.sarif {

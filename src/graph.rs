@@ -8,6 +8,7 @@
 //! [`CallGraph::query`] can answer `Unknown` rather than lie with
 //! `Unreachable` when the edge set may be incomplete.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -70,6 +71,11 @@ pub struct CallGraph {
     roots: HashSet<String>,
     /// Unresolved call sites per function.
     unresolved: HashMap<String, Vec<Unresolved>>,
+    /// The BFS from the roots, computed once and reused by every
+    /// query: an audit asks about hundreds of functions, and the
+    /// traversal is the same for all of them. The graph is immutable
+    /// after building, so the cached traversal stays valid.
+    bfs_cache: RefCell<Option<(HashSet<String>, HashMap<String, String>)>>,
 }
 
 impl CallGraph {
@@ -79,7 +85,12 @@ impl CallGraph {
             .manifest_path(manifest_path)
             .exec()
             .context("cargo metadata failed")?;
+        Self::build_with_metadata(&metadata)
+    }
 
+    /// Build the call graph from metadata the caller already has, so
+    /// an audit runs `cargo metadata` once instead of twice.
+    pub fn build_with_metadata(metadata: &cargo_metadata::Metadata) -> Result<CallGraph> {
         let members: HashSet<&cargo_metadata::PackageId> =
             metadata.workspace_members.iter().collect();
         let dep_names: HashSet<String> = metadata
@@ -120,7 +131,8 @@ impl CallGraph {
     /// Decide whether `target` (a full path like `foo::bar::baz`) is
     /// reachable from the roots, returning the shortest witness chain.
     pub fn query(&self, target: &str) -> Reachability {
-        let (visited, parent) = self.bfs();
+        let cached = self.bfs_cached();
+        let (visited, parent) = &*cached;
         if visited.contains(target) {
             let mut chain = vec![target.to_owned()];
             let mut node = target;
@@ -167,6 +179,18 @@ impl CallGraph {
 
     /// Breadth-first walk from the roots. Returns the visited set and
     /// the parent map used to rebuild witness chains.
+    /// The BFS from the roots, computed once and reused by every
+    /// query. The traversal does not depend on the target.
+    fn bfs_cached(&self) -> std::cell::Ref<'_, (HashSet<String>, HashMap<String, String>)> {
+        if self.bfs_cache.borrow().is_none() {
+            let bfs = self.bfs();
+            *self.bfs_cache.borrow_mut() = Some(bfs);
+        }
+        std::cell::Ref::map(self.bfs_cache.borrow(), |cache| {
+            cache.as_ref().expect("bfs cache filled above")
+        })
+    }
+
     fn bfs(&self) -> (HashSet<String>, HashMap<String, String>) {
         let mut parent: HashMap<String, String> = HashMap::new();
         let mut visited: HashSet<String> = HashSet::new();
@@ -724,6 +748,7 @@ impl Collector {
             adjacency,
             roots,
             unresolved,
+            bfs_cache: RefCell::new(None),
         }
     }
 }

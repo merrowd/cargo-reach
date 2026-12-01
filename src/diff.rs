@@ -16,6 +16,7 @@
 //! function yields nothing, and a derived path is only used when the
 //! function actually exists in the vulnerable source tree.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -349,6 +350,14 @@ fn collect_items(
     for item in items {
         match item {
             syn::Item::Mod(item_mod) => {
+                // A test module never ships in the library, so a
+                // function inside one cannot be reached from a
+                // dependent crate and must not be blamed as vulnerable.
+                // Only an exact #[cfg(test)] counts: a feature named
+                // "test" still ships its code.
+                if has_cfg_test(&item_mod.attrs) {
+                    continue;
+                }
                 if let Some((_, inner)) = &item_mod.content {
                     let mut child = modules.to_vec();
                     child.push(item_mod.ident.to_string());
@@ -356,6 +365,9 @@ fn collect_items(
                 }
             }
             syn::Item::Fn(item_fn) => {
+                if has_test_attr(&item_fn.attrs) {
+                    continue;
+                }
                 let path = fn_path(
                     crate_name,
                     modules,
@@ -366,6 +378,9 @@ fn collect_items(
                 collect_block_fns(&item_fn.block, &path, out);
             }
             syn::Item::Impl(item_impl) => {
+                if has_cfg_test(&item_impl.attrs) {
+                    continue;
+                }
                 let ty = type_last_segment(&item_impl.self_ty);
                 for impl_item in &item_impl.items {
                     if let syn::ImplItem::Fn(method) = impl_item {
@@ -381,6 +396,9 @@ fn collect_items(
                 }
             }
             syn::Item::Trait(item_trait) => {
+                if has_cfg_test(&item_trait.attrs) {
+                    continue;
+                }
                 let trait_name = item_trait.ident.to_string();
                 for trait_item in &item_trait.items {
                     if let syn::TraitItem::Fn(method) = trait_item {
@@ -412,6 +430,26 @@ fn collect_block_fns(block: &syn::Block, parent_path: &str, out: &mut Vec<(Strin
             collect_block_fns(&nested.block, &path, out);
         }
     }
+}
+
+/// Whether `attrs` carry exactly `#[cfg(test)]`. The token stream
+/// of `#[cfg(test)]` is just `test`; anything else, like
+/// `#[cfg(feature = "test")]`, still ships its code.
+fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .meta
+                .require_list()
+                .map(|list| list.tokens.to_string().trim() == "test")
+                .unwrap_or(false)
+    })
+}
+
+/// Whether `attrs` carry a plain `#[test]` marker. Such a function
+/// only exists in test builds.
+fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| attr.path().is_ident("test"))
 }
 
 fn fn_path(crate_name: &str, modules: &[String], impl_type: Option<&str>, name: &str) -> String {
@@ -470,10 +508,19 @@ fn changed_between(old_dir: &Path, new_dir: &Path, crate_name: &str) -> Vec<Stri
         let Some(modules) = module_path_from_rel(&components) else {
             continue;
         };
+        let new_path = new_src.join(rel);
+        // Most files in a patch release are untouched, and identical
+        // bytes mean identical functions, so only parse files that
+        // actually differ. This is what keeps derivation fast on
+        // crates with hundreds of files.
+        if new_path.is_file()
+            && std::fs::read(path).ok().as_deref() == std::fs::read(&new_path).ok().as_deref()
+        {
+            continue;
+        }
         let Some(old_fns) = functions_in_file(path, &crate_name, &modules) else {
             continue;
         };
-        let new_path = new_src.join(rel);
         let new_fns: HashMap<String, String> = if new_path.is_file() {
             match functions_in_file(&new_path, &crate_name, &modules) {
                 Some(fns) => fns.into_iter().collect(),
@@ -503,6 +550,13 @@ pub struct DiffDeriver {
     /// Whether to fetch fix-commit patches from GitHub when no local
     /// diff is available.
     fetch_fix_diffs: bool,
+    /// Functions defined in each vulnerable source tree, by
+    /// (crate, version). Several advisories for the same crate share
+    /// one parse instead of re-reading the whole tree each time.
+    fn_paths: RefCell<HashMap<(String, Version), HashSet<String>>>,
+    /// Functions changed between a vulnerable tree and a patched one,
+    /// by (crate, vulnerable version, patched dir).
+    changed: RefCell<HashMap<(String, Version, PathBuf), Vec<String>>>,
 }
 
 impl DiffDeriver {
@@ -512,6 +566,8 @@ impl DiffDeriver {
         DiffDeriver {
             sources,
             fetch_fix_diffs,
+            fn_paths: RefCell::new(HashMap::new()),
+            changed: RefCell::new(HashMap::new()),
         }
     }
 
@@ -538,6 +594,8 @@ impl DiffDeriver {
         DiffDeriver {
             sources: Vec::new(),
             fetch_fix_diffs: false,
+            fn_paths: RefCell::new(HashMap::new()),
+            changed: RefCell::new(HashMap::new()),
         }
     }
 
@@ -548,32 +606,78 @@ impl DiffDeriver {
         let Some(vuln_dir) = self.source_dir(&advisory.crate_name, version) else {
             return Vec::new();
         };
-        let candidates = match self.patched_dir(advisory, vuln_dir) {
-            Some(patched_dir) => changed_between(vuln_dir, &patched_dir, &advisory.crate_name),
-            None => {
-                if self.fetch_fix_diffs {
-                    fetch_fix_patch(&advisory.references)
-                        .map(|patch| changed_functions(&patch, &advisory.crate_name))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
+        match self.patched_dir(advisory, vuln_dir) {
+            Some(patched_dir) => {
+                // Local diff: every candidate is a function in the
+                // vulnerable tree by construction, so there is nothing
+                // to filter against the whole tree.
+                self.changed_cached(vuln_dir, &patched_dir, &advisory.crate_name, version)
             }
-        };
-        if candidates.is_empty() {
-            return Vec::new();
+            None => {
+                if !self.fetch_fix_diffs {
+                    return Vec::new();
+                }
+                let candidates = fetch_fix_patch(&advisory.references)
+                    .map(|patch| changed_functions(&patch, &advisory.crate_name))
+                    .unwrap_or_default();
+                if candidates.is_empty() {
+                    return Vec::new();
+                }
+                // A fetched patch can name functions the vulnerable
+                // tree does not have: added test functions, or
+                // functions from another crate in the same repo.
+                // Only functions that really exist in the vulnerable
+                // source are kept.
+                let real = self.fn_paths_cached(vuln_dir, &advisory.crate_name, version);
+                let mut derived: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|path| real.contains(path))
+                    .collect();
+                derived.sort();
+                derived.dedup();
+                derived
+            }
         }
-        // Only functions that really exist in the vulnerable source.
-        // This drops added test functions and paths from other crates
-        // in the same repo, which a patch can also touch.
-        let real = crate_function_paths(vuln_dir, &advisory.crate_name);
-        let mut derived: Vec<String> = candidates
-            .into_iter()
-            .filter(|path| real.contains(path))
-            .collect();
-        derived.sort();
-        derived.dedup();
-        derived
+    }
+
+    /// `changed_between` for one (crate, vulnerable version, patched
+    /// dir), cached: several advisories for the same crate usually
+    /// share the same pair of trees.
+    fn changed_cached(
+        &self,
+        vuln_dir: &Path,
+        patched_dir: &Path,
+        crate_name: &str,
+        version: &Version,
+    ) -> Vec<String> {
+        let key = (
+            crate_name.to_owned(),
+            version.clone(),
+            patched_dir.to_path_buf(),
+        );
+        if let Some(cached) = self.changed.borrow().get(&key) {
+            return cached.clone();
+        }
+        let changed = changed_between(vuln_dir, patched_dir, crate_name);
+        self.changed.borrow_mut().insert(key, changed.clone());
+        changed
+    }
+
+    /// The function paths in one vulnerable source tree, cached by
+    /// (crate, version).
+    fn fn_paths_cached(
+        &self,
+        vuln_dir: &Path,
+        crate_name: &str,
+        version: &Version,
+    ) -> HashSet<String> {
+        let key = (crate_name.to_owned(), version.clone());
+        if let Some(cached) = self.fn_paths.borrow().get(&key) {
+            return cached.clone();
+        }
+        let paths = crate_function_paths(vuln_dir, crate_name);
+        self.fn_paths.borrow_mut().insert(key, paths.clone());
+        paths
     }
 
     fn source_dir(&self, crate_name: &str, version: &Version) -> Option<&Path> {
@@ -832,6 +936,57 @@ index 0f5ef69c..ab940645 100644
             derived,
             ["demo::Guard::check", "demo::dict::from_continuous",]
         );
+    }
+
+    #[test]
+    fn changed_test_fn_is_not_blamed() {
+        // The fixture's test module changed between the two trees, but
+        // a #[cfg(test)] function never ships in the library, so it
+        // must not be derived as a vulnerable function. The exact
+        // assertion in local_diff_derives_changed_fns_only covers the
+        // derive path; this covers the filter set too.
+        let paths = crate_function_paths(&fixture_tree("diff-crate-vuln"), "demo");
+        assert!(!paths.contains("demo::tests::changed_test"));
+        let deriver = DiffDeriver::new(
+            vec![
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.1.0").unwrap(),
+                    fixture_tree("diff-crate-vuln"),
+                ),
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.2.0").unwrap(),
+                    fixture_tree("diff-crate-fixed"),
+                ),
+            ],
+            false,
+        );
+        let derived = deriver.derive(&demo_advisory(), &Version::parse("0.1.0").unwrap());
+        assert!(!derived.contains(&"demo::tests::changed_test".to_owned()));
+    }
+
+    #[test]
+    fn derive_twice_agrees() {
+        // The per-crate caches must not change what derive returns.
+        let deriver = DiffDeriver::new(
+            vec![
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.1.0").unwrap(),
+                    fixture_tree("diff-crate-vuln"),
+                ),
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.2.0").unwrap(),
+                    fixture_tree("diff-crate-fixed"),
+                ),
+            ],
+            false,
+        );
+        let first = deriver.derive(&demo_advisory(), &Version::parse("0.1.0").unwrap());
+        let second = deriver.derive(&demo_advisory(), &Version::parse("0.1.0").unwrap());
+        assert_eq!(first, second);
     }
 
     #[test]

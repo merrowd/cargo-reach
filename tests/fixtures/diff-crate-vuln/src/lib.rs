@@ -13,3 +13,11 @@ impl Guard {
         n <= self.limit
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn changed_test() {
+        assert_eq!(super::unchanged(1), 2);
+    }
+}
