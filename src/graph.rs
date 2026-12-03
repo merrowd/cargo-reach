@@ -162,6 +162,9 @@ impl CallGraph {
     /// crate-level reachability can be decided.
     pub fn crate_reachable(&self, crate_name: &str) -> bool {
         let (visited, _) = self.bfs();
+        // Graph nodes use the crate name as written in Rust source,
+        // with hyphens as underscores; the advisory name keeps them.
+        let crate_name = crate_name.replace('-', "_");
         let prefix = format!("{crate_name}::");
         visited.iter().any(|node| node.starts_with(&prefix))
     }
@@ -2177,6 +2180,24 @@ mod tests {
                 chain: vec!["testcrate::a".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn hyphenated_crate_name_is_reachable() {
+        // Graph nodes spell a hyphenated crate with underscores, as in
+        // Rust source; the advisory name keeps the hyphen. Before this
+        // fix, a used hyphenated crate looked unreachable at crate
+        // level, so an advisory with no function data and no derivable
+        // diff got a false Unreachable instead of Unknown.
+        let graph = CallGraph::from_source_deps(
+            "testcrate",
+            "pub fn entry() { quick_xml::read(); }",
+            true,
+            &["quick_xml"],
+        );
+        assert!(graph.crate_reachable("quick-xml"));
+        assert!(graph.crate_reachable("quick_xml"));
+        assert!(!graph.crate_reachable("other-crate"));
     }
 
     #[test]

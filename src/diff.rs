@@ -12,6 +12,13 @@
 //!   in with `--fetch-fix-diffs`. Off by default: audits stay offline
 //!   unless the user asks for network.
 //!
+//! When both are available, the fix-commit patch wins: it changes only
+//! what the fix itself touches, while a release-to-release diff also
+//! blames every unrelated change that shipped in the same release.
+//! The local diff stays as the fallback when there is no fix commit,
+//! the fetch fails, or the patch names no function in the vulnerable
+//! tree.
+//!
 //! Nothing here guesses: a diff that does not clearly identify a changed
 //! function yields nothing, and a derived path is only used when the
 //! function actually exists in the vulnerable source tree.
@@ -601,43 +608,71 @@ impl DiffDeriver {
 
     /// Derive vulnerable function paths for an advisory with no
     /// function data, at the resolved `version`. Empty when nothing
-    /// could be derived; never a guess.
+    /// could be derived; never a guess. When fetching is on, the fix
+    /// commit's patch is tried first and the local release-to-release
+    /// diff is only the fallback; with fetching off, only the local
+    /// diff is used.
     pub fn derive(&self, advisory: &Advisory, version: &Version) -> Vec<String> {
         let Some(vuln_dir) = self.source_dir(&advisory.crate_name, version) else {
             return Vec::new();
         };
-        match self.patched_dir(advisory, vuln_dir) {
-            Some(patched_dir) => {
-                // Local diff: every candidate is a function in the
-                // vulnerable tree by construction, so there is nothing
-                // to filter against the whole tree.
-                self.changed_cached(vuln_dir, &patched_dir, &advisory.crate_name, version)
-            }
-            None => {
-                if !self.fetch_fix_diffs {
-                    return Vec::new();
-                }
-                let candidates = fetch_fix_patch(&advisory.references)
-                    .map(|patch| changed_functions(&patch, &advisory.crate_name))
-                    .unwrap_or_default();
-                if candidates.is_empty() {
-                    return Vec::new();
-                }
-                // A fetched patch can name functions the vulnerable
-                // tree does not have: added test functions, or
-                // functions from another crate in the same repo.
-                // Only functions that really exist in the vulnerable
-                // source are kept.
-                let real = self.fn_paths_cached(vuln_dir, &advisory.crate_name, version);
-                let mut derived: Vec<String> = candidates
-                    .into_iter()
-                    .filter(|path| real.contains(path))
-                    .collect();
-                derived.sort();
-                derived.dedup();
-                derived
+        let fetched = if self.fetch_fix_diffs {
+            fetch_fix_patch(&advisory.references)
+        } else {
+            None
+        };
+        self.derive_with_patch(advisory, version, vuln_dir, fetched.as_deref())
+    }
+
+    /// Derive with an already-fetched fix-commit patch, or `None` when
+    /// no patch was fetched. Kept separate from [`DiffDeriver::derive`]
+    /// so the preference order is testable without network: a patch
+    /// that names a function in the vulnerable tree wins over the
+    /// local diff, and anything else falls back to it.
+    fn derive_with_patch(
+        &self,
+        advisory: &Advisory,
+        version: &Version,
+        vuln_dir: &Path,
+        fetched_patch: Option<&str>,
+    ) -> Vec<String> {
+        if let Some(patch) = fetched_patch {
+            let derived = self.patch_functions(patch, advisory, version, vuln_dir);
+            if !derived.is_empty() {
+                return derived;
             }
         }
+        match self.patched_dir(advisory, vuln_dir) {
+            Some(patched_dir) => {
+                self.changed_cached(vuln_dir, &patched_dir, &advisory.crate_name, version)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// The functions a fix-commit patch changes that actually exist in
+    /// the vulnerable tree. A fetched patch can name functions the
+    /// vulnerable tree does not have: added test functions, or
+    /// functions from another crate in the same repo.
+    fn patch_functions(
+        &self,
+        patch: &str,
+        advisory: &Advisory,
+        version: &Version,
+        vuln_dir: &Path,
+    ) -> Vec<String> {
+        let candidates = changed_functions(patch, &advisory.crate_name);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let real = self.fn_paths_cached(vuln_dir, &advisory.crate_name, version);
+        let mut derived: Vec<String> = candidates
+            .into_iter()
+            .filter(|path| real.contains(path))
+            .collect();
+        derived.sort();
+        derived.dedup();
+        derived
     }
 
     /// `changed_between` for one (crate, vulnerable version, patched
@@ -912,6 +947,73 @@ index 0f5ef69c..ab940645 100644
             references: Vec::new(),
             severity: None,
         }
+    }
+
+    #[test]
+    fn fix_commit_patch_beats_local_diff() {
+        // The local release-to-release diff changes two functions,
+        // but the fix-commit patch only touches from_continuous: the
+        // tighter signal wins, Guard::check is not blamed.
+        let deriver = DiffDeriver::new(
+            vec![
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.1.0").unwrap(),
+                    fixture_tree("diff-crate-vuln"),
+                ),
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.2.0").unwrap(),
+                    fixture_tree("diff-crate-fixed"),
+                ),
+            ],
+            true,
+        );
+        let derived = deriver.derive_with_patch(
+            &demo_advisory(),
+            &Version::parse("0.1.0").unwrap(),
+            fixture_tree("diff-crate-vuln").as_path(),
+            Some(PATCH),
+        );
+        assert_eq!(derived, ["demo::dict::from_continuous"]);
+    }
+
+    #[test]
+    fn fetched_patch_without_a_match_falls_back_to_local_diff() {
+        // A patch that names no function in the vulnerable tree is not
+        // a derivation at all, so the local diff is used instead.
+        let patch = r#"diff --git a/src/other.rs b/src/other.rs
+--- a/src/other.rs
++++ b/src/other.rs
+@@ -1,3 +1,3 @@ pub fn missing(
+-    let x = 1;
++    let x = 2;
+"#;
+        let deriver = DiffDeriver::new(
+            vec![
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.1.0").unwrap(),
+                    fixture_tree("diff-crate-vuln"),
+                ),
+                (
+                    "demo".to_owned(),
+                    Version::parse("0.2.0").unwrap(),
+                    fixture_tree("diff-crate-fixed"),
+                ),
+            ],
+            true,
+        );
+        let derived = deriver.derive_with_patch(
+            &demo_advisory(),
+            &Version::parse("0.1.0").unwrap(),
+            fixture_tree("diff-crate-vuln").as_path(),
+            Some(patch),
+        );
+        assert_eq!(
+            derived,
+            ["demo::Guard::check", "demo::dict::from_continuous",]
+        );
     }
 
     #[test]

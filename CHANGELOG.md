@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.5
+
+- When an advisory names a fix commit and `--fetch-fix-diffs` is on,
+  the vulnerable functions now come from the fix commit's patch
+  instead of the release-to-release diff. A patch only touches what
+  the fix itself changed, so unrelated changes that shipped in the
+  same release no longer get blamed. The release-to-release diff
+  stays as the fallback when there is no fix commit, the fetch fails,
+  or the patch names no function in the vulnerable tree.
+- Fixed a wrong verdict: an advisory with no function data for a
+  hyphenated crate (for example `quick-xml`) was reported
+  unreachable even when the crate was used, because crate-level
+  reachability compared the hyphenated advisory name against graph
+  nodes that spell the crate with underscores. Such advisories now
+  correctly report unknown instead of unreachable.
+
 ## 0.1.4
 
 - Audits are much faster on crates with many dependencies. The fix-diff
